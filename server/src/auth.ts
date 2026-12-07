@@ -3,190 +3,92 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 
 export const SESSION_COOKIE_NAME = 'cv_session';
 
-function b64urlEncode(data: string | Buffer): string {
-  return Buffer.from(data)
-    .toString('base64')
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/g, '');
-}
+const hmac = (body: string, secret: string) => crypto.createHmac('sha256', secret).update(body).digest('base64url');
+const signToken = (payload: Record<string, unknown>, secret: string) => {
+  const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  return `${body}.${hmac(body, secret)}`;
+};
 
-function b64urlDecode(str: string): Buffer {
-  const padded = str.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (str.length % 4)) % 4);
-  return Buffer.from(padded, 'base64');
-}
-
-function hmacSign(payloadB64: string, secret: string): string {
-  return b64urlEncode(crypto.createHmac('sha256', secret).update(payloadB64).digest());
-}
-
-export function verifyPassword(input: string, expected: string): boolean {
-  const a = crypto.createHash('sha256').update(input).digest();
-  const b = crypto.createHash('sha256').update(expected).digest();
-  return crypto.timingSafeEqual(a, b);
-}
-
-export function signSessionToken(secret: string, ttlSec = 7 * 24 * 3600): string {
-  const payload = {
-    type: 'session',
-    exp: Math.floor(Date.now() / 1000) + ttlSec,
-    nonce: crypto.randomBytes(8).toString('hex'),
-  };
-  const body = b64urlEncode(JSON.stringify(payload));
-  const sig = hmacSign(body, secret);
-  return `${body}.${sig}`;
-}
-
-export function verifySessionToken(token: string | undefined, secret: string): boolean {
-  if (!token) return false;
-  const parts = token.split('.');
-  if (parts.length !== 2) return false;
-  const [body, sig] = parts;
-  const expectedSig = hmacSign(body, secret);
-  const sigBuf = Buffer.from(sig);
-  const expBuf = Buffer.from(expectedSig);
-  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-    return false;
-  }
+function verifyToken<T extends { type?: string; exp?: number }>(token: string | undefined, secret: string, type: string): T | null {
+  if (!token) return null;
+  const dot = token.indexOf('.');
+  if (dot <= 0 || token.indexOf('.', dot + 1) !== -1) return null;
+  const body = token.slice(0, dot), sig = token.slice(dot + 1);
+  const expBuf = Buffer.from(hmac(body, secret)), sigBuf = Buffer.from(sig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null;
   try {
-    const parsed = JSON.parse(b64urlDecode(body).toString('utf8')) as {
-      type?: string;
-      exp?: number;
-    };
-    return parsed.type === 'session' && typeof parsed.exp === 'number' && parsed.exp > Date.now() / 1000;
-  } catch {
-    return false;
-  }
+    const p = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as T;
+    return p.type === type && typeof p.exp === 'number' && p.exp > Date.now() / 1000 ? p : null;
+  } catch { return null; }
 }
 
-export function signStreamToken(
-  secret: string,
-  torrentHash: string,
-  fileIndex: number,
-  ttlSec = 12 * 3600
-): string {
-  const payload = {
-    type: 'stream',
-    h: torrentHash.toLowerCase(),
-    i: fileIndex,
-    exp: Math.floor(Date.now() / 1000) + ttlSec,
-  };
-  const body = b64urlEncode(JSON.stringify(payload));
-  const sig = hmacSign(body, secret);
-  return `${body}.${sig}`;
-}
+export const verifyPassword = (input: string, expected: string): boolean =>
+  crypto.timingSafeEqual(crypto.createHash('sha256').update(input).digest(), crypto.createHash('sha256').update(expected).digest());
 
-export function verifyStreamToken(
-  token: string | undefined,
-  secret: string,
-  torrentHash: string,
-  fileIndex: number
-): boolean {
-  if (!token) return false;
-  const parts = token.split('.');
-  if (parts.length !== 2) return false;
-  const [body, sig] = parts;
-  const expectedSig = hmacSign(body, secret);
-  const sigBuf = Buffer.from(sig);
-  const expBuf = Buffer.from(expectedSig);
-  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-    return false;
-  }
-  try {
-    const parsed = JSON.parse(b64urlDecode(body).toString('utf8')) as {
-      type?: string;
-      h?: string;
-      i?: number;
-      exp?: number;
-    };
-    return (
-      parsed.type === 'stream' &&
-      parsed.h === torrentHash.toLowerCase() &&
-      parsed.i === fileIndex &&
-      typeof parsed.exp === 'number' &&
-      parsed.exp > Date.now() / 1000
-    );
-  } catch {
-    return false;
-  }
-}
+export const signSessionToken = (secret: string, ttlSec = 7 * 86400): string =>
+  signToken({ type: 'session', exp: Math.floor(Date.now() / 1000) + ttlSec, nonce: crypto.randomBytes(8).toString('hex') }, secret);
+
+export const verifySessionToken = (token: string | undefined, secret: string): boolean =>
+  verifyToken(token, secret, 'session') !== null;
+
+export const signStreamToken = (secret: string, torrentHash: string, fileIndex: number, ttlSec = 12 * 3600): string =>
+  signToken({ type: 'stream', h: torrentHash.toLowerCase(), i: fileIndex, exp: Math.floor(Date.now() / 1000) + ttlSec }, secret);
+
+export const verifyStreamToken = (token: string | undefined, secret: string, torrentHash: string, fileIndex: number): boolean => {
+  const p = verifyToken<{ type?: string; h?: string; i?: number; exp?: number }>(token, secret, 'stream');
+  return Boolean(p && p.h === torrentHash.toLowerCase() && p.i === fileIndex);
+};
 
 export function extractSessionToken(req: FastifyRequest): string | undefined {
   const cookieToken = req.cookies?.[SESSION_COOKIE_NAME];
   if (cookieToken) return cookieToken;
   const auth = req.headers.authorization;
-  if (auth && auth.startsWith('Bearer ')) {
-    return auth.slice(7).trim();
-  }
-  return undefined;
+  return auth?.startsWith('Bearer ') ? auth.slice(7).trim() : undefined;
 }
 
 export function createAuthHook(secret: string) {
   return async function requireAuth(req: FastifyRequest, reply: FastifyReply) {
-    const token = extractSessionToken(req);
-    if (!verifySessionToken(token, secret)) {
+    if (!verifySessionToken(extractSessionToken(req), secret)) {
       return reply.code(401).send({ error: 'Unauthorized', message: '请先登录' });
     }
   };
 }
 
-interface RateLimitEntry {
-  failures: number[];
-  lockedUntil: number;
-}
-
 export class LoginRateLimiter {
-  private entries = new Map<string, RateLimitEntry>();
+  private entries = new Map<string, { failures: number[]; lockedUntil: number }>();
+  private lastPruneAt = 0;
 
-  constructor(
-    private maxAttempts = 5,
-    private windowMs = 10 * 60 * 1000,
-    private lockoutMs = 15 * 60 * 1000
-  ) {}
+  constructor(private maxAttempts = 5, private windowMs = 600_000, private lockoutMs = 900_000, private maxEntries = 10_000) {}
 
+  private prune(now: number): void {
+    if (this.entries.size < this.maxEntries && now - this.lastPruneAt < 60_000) return;
+    this.lastPruneAt = now;
+    for (const [k, e] of this.entries) if (e.lockedUntil <= now) {
+      e.failures = e.failures.filter((t) => now - t < this.windowMs);
+      if (!e.failures.length) this.entries.delete(k);
+    }
+    while (this.entries.size >= this.maxEntries) { const oldest = this.entries.keys().next().value; if (!oldest) break; this.entries.delete(oldest); }
+  }
   check(key: string, now = Date.now()): { allowed: boolean; retryAfterSec: number } {
-    const entry = this.entries.get(key);
-    if (!entry) return { allowed: true, retryAfterSec: 0 };
-
-    if (entry.lockedUntil > now) {
-      return {
-        allowed: false,
-        retryAfterSec: Math.max(1, Math.ceil((entry.lockedUntil - now) / 1000)),
-      };
-    }
-
-    entry.failures = entry.failures.filter((t) => now - t < this.windowMs);
-    if (entry.failures.length === 0) {
-      this.entries.delete(key);
-    }
+    const e = this.entries.get(key);
+    if (!e) return { allowed: true, retryAfterSec: 0 };
+    if (e.lockedUntil > now) return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((e.lockedUntil - now) / 1000)) };
+    e.failures = e.failures.filter((t) => now - t < this.windowMs);
+    if (!e.failures.length) this.entries.delete(key);
     return { allowed: true, retryAfterSec: 0 };
   }
-
   recordFailure(key: string, now = Date.now()): { locked: boolean; remainingAttempts: number; retryAfterSec: number } {
-    const entry = this.entries.get(key) ?? { failures: [], lockedUntil: 0 };
-    entry.failures = entry.failures.filter((t) => now - t < this.windowMs);
-    entry.failures.push(now);
-
-    if (entry.failures.length >= this.maxAttempts) {
-      entry.lockedUntil = now + this.lockoutMs;
-      entry.failures = [];
-      this.entries.set(key, entry);
-      return {
-        locked: true,
-        remainingAttempts: 0,
-        retryAfterSec: Math.ceil(this.lockoutMs / 1000),
-      };
-    }
-
-    this.entries.set(key, entry);
-    return {
-      locked: false,
-      remainingAttempts: this.maxAttempts - entry.failures.length,
-      retryAfterSec: 0,
-    };
-  }
-
-  recordSuccess(key: string): void {
+    this.prune(now);
+    const e = this.entries.get(key) ?? { failures: [], lockedUntil: 0 };
+    e.failures = e.failures.filter((t) => now - t < this.windowMs);
+    e.failures.push(now);
     this.entries.delete(key);
+    if (e.failures.length >= this.maxAttempts) {
+      e.lockedUntil = now + this.lockoutMs; e.failures = []; this.entries.set(key, e);
+      return { locked: true, remainingAttempts: 0, retryAfterSec: Math.ceil(this.lockoutMs / 1000) };
+    }
+    this.entries.set(key, e);
+    return { locked: false, remainingAttempts: this.maxAttempts - e.failures.length, retryAfterSec: 0 };
   }
+  recordSuccess(key: string): void { this.entries.delete(key); }
 }

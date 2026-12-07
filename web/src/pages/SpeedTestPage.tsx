@@ -1,181 +1,130 @@
-import React, { useEffect, useState } from 'react';
-import { Gauge, Play, Trash2, CheckCircle2, XCircle, Activity, Wifi } from 'lucide-react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { Gauge, Play, Square, Trash2, CheckCircle2, XCircle, Activity, Wifi } from 'lucide-react';
 import type { SpeedTestRecord } from '../types';
 import { apiFetch, evaluateBandwidth } from '../lib/api';
+import { useToast } from '../components/ui';
 
-interface SpeedSample {
-  sec: number;
-  mbps: number;
-}
-
-export const SpeedTestPage: React.FC = () => {
-  const [nodeNote, setNodeNote] = useState('');
-  const [singleMb, setSingleMb] = useState(25);
-  const [running, setRunning] = useState(false);
-  const [stage, setStage] = useState<'idle' | 'ping' | 'single' | 'multi' | 'done'>('idle');
-  const [pingMs, setPingMs] = useState<number>(0);
-  const [singleMbps, setSingleMbps] = useState<number>(0);
-  const [multiMbps, setMultiMbps] = useState<number>(0);
-  const [samples, setSamples] = useState<SpeedSample[]>([]);
-  const [history, setHistory] = useState<SpeedTestRecord[]>([]);
-  const [error, setError] = useState('');
-
-  const loadHistory = async () => {
-    try {
-      const res = await apiFetch<{ history: SpeedTestRecord[] }>('/api/speedtest/history');
-      setHistory(res.history);
-    } catch {
-      // ignore
-    }
-  };
-
-  useEffect(() => {
-    void loadHistory();
-  }, []);
-
-  const measurePing = async (): Promise<number> => {
-    const rtts: number[] = [];
-    for (let i = 0; i < 5; i++) {
-      const t0 = performance.now();
-      await fetch(`/api/speedtest/ping?t=${Date.now()}-${i}`, {
-        credentials: 'include',
-        cache: 'no-store',
-      });
-      rtts.push(performance.now() - t0);
-    }
-    rtts.sort((a, b) => a - b);
-    return Number(rtts[Math.floor(rtts.length / 2)].toFixed(1));
-  };
-
-  const measureSingleThread = async (mb: number): Promise<number> => {
-    const t0 = performance.now();
-    let lastTick = t0;
-    let totalBytes = 0;
-    let windowBytes = 0;
-    const collected: SpeedSample[] = [];
-
-    const res = await fetch(`/api/speedtest/download?mb=${mb}&r=${Date.now()}`, {
-      credentials: 'include',
-      cache: 'no-store',
-    });
-    if (!res.ok || !res.body) throw new Error('测速接口请求失败');
-
-    const reader = res.body.getReader();
+async function drainDownload(url: string, signal: AbortSignal, onBytes: (n: number) => void) {
+  const res = await fetch(url, { credentials: 'include', cache: 'no-store', signal });
+  if (!res.ok || !res.body) throw new Error(`测速请求失败 (${res.status})`);
+  const reader = res.body.getReader();
+  try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (value) {
-        totalBytes += value.byteLength;
-        windowBytes += value.byteLength;
-      }
-      const now = performance.now();
-      if (now - lastTick >= 200) {
-        const dtSec = (now - lastTick) / 1000;
-        const instMbps = (windowBytes * 8) / (dtSec * 1_000_000);
-        collected.push({
-          sec: Number(((now - t0) / 1000).toFixed(2)),
-          mbps: Number(instMbps.toFixed(2)),
-        });
-        setSamples([...collected]);
-        const avgSoFar = (totalBytes * 8) / (((now - t0) / 1000) * 1_000_000);
-        setSingleMbps(Number(avgSoFar.toFixed(2)));
-        lastTick = now;
-        windowBytes = 0;
-      }
+      if (value) onBytes(value.byteLength);
     }
+  } finally { reader.releaseLock(); }
+}
 
-    const totalSec = Math.max(0.05, (performance.now() - t0) / 1000);
-    const finalMbps = Number(((totalBytes * 8) / (totalSec * 1_000_000)).toFixed(2));
-    setSingleMbps(finalMbps);
-    return finalMbps;
-  };
+const toMbps = (bytes: number, sec: number) => Number(((bytes * 8) / (Math.max(0.05, sec) * 1e6)).toFixed(2));
 
-  const measureMultiThread = async (mbPerThread: number, threads = 4): Promise<number> => {
-    const t0 = performance.now();
-    let totalBytes = 0;
+export const SpeedTestPage: React.FC = () => {
+  const { toast, confirm } = useToast();
+  const gradId = useId();
+  const abortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+  const [note, setNote] = useState('');
+  const [singleMb, setSingleMb] = useState(25);
+  const [running, setRunning] = useState(false);
+  const [stage, setStage] = useState<'idle' | 'ping' | 'single' | 'multi' | 'done'>('idle');
+  const [metrics, setMetrics] = useState({ ping: 0, single: 0, multi: 0 });
+  const [samples, setSamples] = useState<Array<{ sec: number; mbps: number }>>([]);
+  const [history, setHistory] = useState<SpeedTestRecord[]>([]);
+  const [error, setError] = useState('');
 
-    await Promise.all(
-      Array.from({ length: threads }, async (_, idx) => {
-        const res = await fetch(
-          `/api/speedtest/download?mb=${mbPerThread}&c=${idx}&r=${Date.now()}`,
-          { credentials: 'include', cache: 'no-store' }
-        );
-        if (!res.ok || !res.body) throw new Error('多线程测速失败');
-        const reader = res.body.getReader();
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value) {
-            totalBytes += value.byteLength;
-            const elapsed = Math.max(0.1, (performance.now() - t0) / 1000);
-            setMultiMbps(Number(((totalBytes * 8) / (elapsed * 1_000_000)).toFixed(2)));
-          }
-        }
-      })
-    );
+  const loadHistory = useCallback(async (signal?: AbortSignal) => {
+    try { const r = await apiFetch<{ history: SpeedTestRecord[] }>('/api/speedtest/history', { signal }); setHistory(r.history); } catch { /* non-fatal */ }
+  }, []);
 
-    const totalSec = Math.max(0.05, (performance.now() - t0) / 1000);
-    const finalMbps = Number(((totalBytes * 8) / (totalSec * 1_000_000)).toFixed(2));
-    setMultiMbps(finalMbps);
-    return finalMbps;
-  };
+  useEffect(() => {
+    mountedRef.current = true;
+    const c = new AbortController();
+    void loadHistory(c.signal);
+    return () => { mountedRef.current = false; c.abort(); abortRef.current?.abort(); };
+  }, [loadHistory]);
 
   const runTest = async () => {
-    setRunning(true);
-    setError('');
-    setSamples([]);
-    setPingMs(0);
-    setSingleMbps(0);
-    setMultiMbps(0);
-
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    setRunning(true); setError(''); setSamples([]); setMetrics({ ping: 0, single: 0, multi: 0 });
     try {
       setStage('ping');
-      const p = await measurePing();
-      setPingMs(p);
+      const rtts: number[] = [];
+      for (let i = 0; i < 5; i++) {
+        const t0 = performance.now();
+        const r = await fetch(`/api/speedtest/ping?t=${Date.now()}-${i}`, { credentials: 'include', cache: 'no-store', signal: ctrl.signal });
+        if (!r.ok) throw new Error(`延迟测试失败 (${r.status})`);
+        rtts.push(performance.now() - t0);
+      }
+      rtts.sort((a, b) => a - b);
+      const ping = Number(rtts[2].toFixed(1));
+      setMetrics((m) => ({ ...m, ping }));
 
       setStage('single');
-      const s = await measureSingleThread(singleMb);
+      const t1 = performance.now();
+      let lastTick = t1, sTotal = 0, win = 0;
+      const collected: Array<{ sec: number; mbps: number }> = [];
+      await drainDownload(`/api/speedtest/download?mb=${singleMb}&r=${Date.now()}`, ctrl.signal, (n) => {
+        sTotal += n; win += n;
+        const now = performance.now();
+        if (now - lastTick >= 150) {
+          collected.push({ sec: Number(((now - t1) / 1000).toFixed(2)), mbps: toMbps(win, (now - lastTick) / 1000) });
+          setSamples([...collected]);
+          setMetrics((m) => ({ ...m, single: toMbps(sTotal, (now - t1) / 1000) }));
+          lastTick = now; win = 0;
+        }
+      });
+      const single = toMbps(sTotal, (performance.now() - t1) / 1000);
+      setMetrics((m) => ({ ...m, single }));
 
       setStage('multi');
-      const m = await measureMultiThread(Math.max(8, Math.round(singleMb / 2)), 4);
+      const t2 = performance.now();
+      let mTotal = 0;
+      const ticker = window.setInterval(() => setMetrics((m) => ({ ...m, multi: toMbps(mTotal, Math.max(0.1, (performance.now() - t2) / 1000)) })), 150);
+      try {
+        const mbPer = Math.max(8, Math.round(singleMb / 2));
+        await Promise.all([0, 1, 2, 3].map((i) => drainDownload(`/api/speedtest/download?mb=${mbPer}&c=${i}&r=${Date.now()}`, ctrl.signal, (n) => { mTotal += n; })));
+      } finally { window.clearInterval(ticker); }
+      const multi = toMbps(mTotal, (performance.now() - t2) / 1000);
+      setMetrics((m) => ({ ...m, multi }));
 
       setStage('done');
-      const verdict = evaluateBandwidth(s, m);
-
+      const v = evaluateBandwidth(single, multi);
       await apiFetch('/api/speedtest/history', {
-        method: 'POST',
-        body: JSON.stringify({
-          pingMs: p,
-          singleThreadMbps: s,
-          multiThreadMbps: m,
-          rating: verdict.rating,
-          note: nodeNote.trim() || '当前节点',
-        }),
+        method: 'POST', signal: ctrl.signal,
+        body: JSON.stringify({ pingMs: ping, singleThreadMbps: single, multiThreadMbps: multi, rating: v.rating, note: note.trim() || '当前节点' }),
       });
       await loadHistory();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '测速中断');
+    } catch (e) {
+      if (!mountedRef.current) return;
       setStage('idle');
-    } finally {
-      setRunning(false);
-    }
+      if (e instanceof DOMException && e.name === 'AbortError') toast.info('已停止测速');
+      else setError(e instanceof Error ? e.message : '测速中断');
+    } finally { if (mountedRef.current) setRunning(false); }
   };
 
-  const handleDeleteRecord = async (id: number) => {
-    await apiFetch(`/api/speedtest/history/${id}`, { method: 'DELETE' });
-    await loadHistory();
+  const delRec = async (id: number) => {
+    if (!(await confirm({ title: '删除这条测速记录？', confirmLabel: '删除', danger: true }))) return;
+    try { await apiFetch(`/api/speedtest/history/${id}`, { method: 'DELETE' }); await loadHistory(); toast.ok('已删除测速记录'); }
+    catch (e) { toast.err(e instanceof Error ? e.message : '删除失败'); }
   };
 
-  const verdict = stage === 'done' ? evaluateBandwidth(singleMbps, multiMbps) : null;
-  const maxSampleMbps = Math.max(20, ...samples.map((s) => s.mbps));
+  const verdict = stage === 'done' ? evaluateBandwidth(metrics.single, metrics.multi) : null;
+  const peakIdx = samples.reduce((bi, s, i) => (s.mbps > (samples[bi]?.mbps ?? -1) ? i : bi), 0);
+  const peak = samples[peakIdx]?.mbps ?? 0;
+  const maxAxis = Math.max(20, peak * 1.12);
+  const avgY = metrics.single > 0 ? 140 - Math.min(132, (metrics.single / maxAxis) * 128) : null;
+  const coords = samples.map((s, i) => [samples.length > 1 ? (i / (samples.length - 1)) * 600 : 0, 140 - Math.min(132, (s.mbps / maxAxis) * 128)] as const);
+  const pts = coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
+  const peakPt = coords[peakIdx];
 
-  const chartPoints = samples
-    .map((s, idx) => {
-      const x = samples.length > 1 ? (idx / (samples.length - 1)) * 600 : 0;
-      const y = 140 - Math.min(132, (s.mbps / maxSampleMbps) * 128);
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(' ');
+  const kpis = [
+    { active: stage === 'ping', cls: 'bg-amber-500/[0.06] border-amber-400/35', icon: <Wifi className="w-3.5 h-3.5 text-amber-400" />, label: '往返延迟', val: metrics.ping > 0 ? `${metrics.ping} ms` : stage === 'ping' ? '测延迟...' : '--', valCls: 'text-white', sub: '影响起播与拖动响应' },
+    { active: stage === 'single', cls: 'bg-white/[0.06] border-white/25', icon: <Activity className="w-3.5 h-3.5 text-white" />, label: '单线程吞吐（网页直出）', val: metrics.single > 0 ? `${metrics.single} Mbps` : stage === 'single' ? '采样中...' : '--', valCls: 'text-white', sub: metrics.single > 0 ? `约 ${(metrics.single / 8).toFixed(2)} MB/s` : '浏览器播放的核心参考' },
+    { active: stage === 'multi', cls: 'bg-emerald-500/[0.06] border-emerald-400/35', icon: <Gauge className="w-3.5 h-3.5 text-emerald-400" />, label: '4 线程并发（本地播放器）', val: metrics.multi > 0 ? `${metrics.multi} Mbps` : stage === 'multi' ? '采样中...' : '--', valCls: 'text-emerald-300', sub: metrics.multi > 0 ? `约 ${(metrics.multi / 8).toFixed(2)} MB/s` : 'Infuse / PotPlayer 缓冲上限' },
+  ];
 
   return (
     <div className="space-y-6">
@@ -183,144 +132,54 @@ export const SpeedTestPage: React.FC = () => {
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div>
             <h2 className="text-base font-semibold text-white">观影链路测速与清晰度诊断</h2>
-            <p className="text-xs text-zinc-400 mt-1">
-              纯内存不可压缩随机流实测，验证当前网络节点能否流畅播放 1080P / 4K 原盘。
-            </p>
+            <p className="text-xs text-zinc-400 mt-1">纯内存不可压缩随机流实测，验证当前网络节点能否流畅播放 1080P / 4K 原盘。</p>
           </div>
-
           <div className="flex items-center gap-2 flex-wrap">
-            <input
-              type="text"
-              value={nodeNote}
-              onChange={(e) => setNodeNote(e.target.value)}
-              placeholder="备注节点（如 香港CN2）"
-              disabled={running}
-              className="cinema-input px-3.5 py-2 text-xs w-44"
-            />
-            <select
-              value={singleMb}
-              onChange={(e) => setSingleMb(Number(e.target.value))}
-              disabled={running}
-              className="cinema-input px-3 py-2 text-xs"
-            >
-              <option value={15}>15 MB 轻测</option>
-              <option value={25}>25 MB 标准</option>
-              <option value={50}>50 MB 压测</option>
+            <input type="text" aria-label="节点备注" value={note} onChange={(e) => setNote(e.target.value)} placeholder="备注节点（如 香港CN2）" disabled={running} className="cinema-input px-3.5 py-2 text-xs w-44" />
+            <select aria-label="测速样本大小" value={singleMb} onChange={(e) => setSingleMb(Number(e.target.value))} disabled={running} className="cinema-input px-3 py-2 text-xs">
+              <option value={15}>15 MB 轻测</option><option value={25}>25 MB 标准</option><option value={50}>50 MB 压测</option>
             </select>
-            <button
-              onClick={() => void runTest()}
-              disabled={running}
-              className="btn-ivory px-5 py-2 text-xs"
-            >
-              <Play className="w-3.5 h-3.5 fill-current" />
-              {running ? '测速中...' : '开始测速'}
-            </button>
+            {running
+              ? <button type="button" onClick={() => abortRef.current?.abort()} className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-rose-500/20 border border-rose-400/40 text-rose-200 hover:bg-rose-500 hover:text-white text-xs font-medium transition"><Square className="w-3 h-3 fill-current" /> 停止测速</button>
+              : <button type="button" onClick={() => void runTest()} className="btn-ivory px-5 py-2 text-xs"><Play className="w-3.5 h-3.5 fill-current" /> 开始测速</button>}
           </div>
         </div>
-
-        {error && (
-          <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200">
-            {error}
-          </div>
-        )}
-
-        {/* Metrics Readout */}
+        {error && <div role="alert" className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200">{error}</div>}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-          <div className="rounded-2xl bg-white/[0.03] border border-white/[0.06] p-5">
-            <div className="text-xs text-zinc-400 flex items-center gap-1.5">
-              <Wifi className="w-3.5 h-3.5 text-amber-400" />
-              往返延迟
+          {kpis.map((k) => (
+            <div key={k.label} className={`rounded-2xl border p-5 transition ${k.active ? k.cls : 'bg-white/[0.025] border-white/[0.06]'}`}>
+              <div className="text-xs text-zinc-400 flex items-center gap-1.5">{k.icon} {k.label}</div>
+              <div className={`text-3xl font-semibold mt-2 tabular-nums ${k.valCls}`}>{k.val}</div>
+              <div className="text-[11px] text-zinc-400 mt-1 tabular-nums">{k.sub}</div>
             </div>
-            <div className="text-3xl font-semibold text-white mt-2 tabular-nums">
-              {pingMs > 0 ? `${pingMs} ms` : stage === 'ping' ? '测延迟...' : '--'}
-            </div>
-            <div className="text-[11px] text-zinc-500 mt-1">影响起播与拖动响应</div>
-          </div>
-
-          <div className="rounded-2xl bg-white/[0.03] border border-white/[0.06] p-5">
-            <div className="text-xs text-zinc-400 flex items-center gap-1.5">
-              <Activity className="w-3.5 h-3.5 text-white" />
-              单线程吞吐（网页直出）
-            </div>
-            <div className="text-3xl font-semibold text-white mt-2 tabular-nums">
-              {singleMbps > 0 ? `${singleMbps} Mbps` : stage === 'single' ? '采样中...' : '--'}
-            </div>
-            <div className="text-[11px] text-zinc-500 mt-1 tabular-nums">
-              {singleMbps > 0 ? `约 ${(singleMbps / 8).toFixed(2)} MB/s` : '浏览器播放的核心参考'}
-            </div>
-          </div>
-
-          <div className="rounded-2xl bg-white/[0.03] border border-white/[0.06] p-5">
-            <div className="text-xs text-zinc-400 flex items-center gap-1.5">
-              <Gauge className="w-3.5 h-3.5 text-emerald-400" />
-              4 线程并发（本地播放器）
-            </div>
-            <div className="text-3xl font-semibold text-emerald-300 mt-2 tabular-nums">
-              {multiMbps > 0 ? `${multiMbps} Mbps` : stage === 'multi' ? '采样中...' : '--'}
-            </div>
-            <div className="text-[11px] text-zinc-500 mt-1 tabular-nums">
-              {multiMbps > 0 ? `约 ${(multiMbps / 8).toFixed(2)} MB/s` : 'Infuse / PotPlayer 缓冲上限'}
-            </div>
-          </div>
+          ))}
         </div>
 
-        {/* Smooth Speed Curve */}
         {samples.length > 1 && (
-          <div className="rounded-2xl bg-[#0c0c10] border border-white/[0.06] p-5">
-            <div className="flex items-center justify-between text-xs text-zinc-400 mb-3">
-              <span>单线程速率波动曲线</span>
-              <span className="text-white tabular-nums">峰值 {maxSampleMbps.toFixed(1)} Mbps</span>
+          <div className="rounded-2xl bg-[#0a0a0e] border border-white/[0.07] p-5">
+            <div className="flex items-center justify-between text-xs text-zinc-400 mb-3 tabular-nums">
+              <span>单线程实时速率示波器</span>
+              <span className="text-zinc-200">峰值 <strong className="text-white">{peak.toFixed(1)}</strong> Mbps · 均值 {metrics.single.toFixed(1)} Mbps</span>
             </div>
-            <svg viewBox="0 0 600 145" className="w-full h-36 overflow-visible">
-              <defs>
-                <linearGradient id="velvetCurve" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="#ffffff" stopOpacity="0.28" />
-                  <stop offset="100%" stopColor="#ffffff" stopOpacity="0.01" />
-                </linearGradient>
-              </defs>
-              <line x1="0" y1="45" x2="600" y2="45" stroke="rgba(255,255,255,0.05)" strokeDasharray="4 4" />
-              <line x1="0" y1="95" x2="600" y2="95" stroke="rgba(255,255,255,0.05)" strokeDasharray="4 4" />
-              <polygon fill="url(#velvetCurve)" points={`0,140 ${chartPoints} 600,140`} />
-              <polyline
-                fill="none"
-                stroke="#ffffff"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                points={chartPoints}
-              />
+            <svg viewBox="0 0 600 145" className="w-full h-36 overflow-visible" role="img" aria-label={`单线程吞吐曲线，峰值 ${peak.toFixed(1)} Mbps`}>
+              <defs><linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#F5F5F7" stopOpacity="0.28" /><stop offset="100%" stopColor="#F5F5F7" stopOpacity="0.01" /></linearGradient></defs>
+              <line x1="0" y1="35" x2="600" y2="35" stroke="rgba(255,255,255,0.05)" strokeDasharray="4 4" />
+              <line x1="0" y1="88" x2="600" y2="88" stroke="rgba(255,255,255,0.05)" strokeDasharray="4 4" />
+              {avgY !== null && <line x1="0" y1={avgY} x2="600" y2={avgY} stroke="rgba(52,211,153,0.45)" strokeDasharray="6 4" />}
+              <polygon fill={`url(#${gradId})`} points={`0,140 ${pts} 600,140`} />
+              <polyline fill="none" stroke="#F5F5F7" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" points={pts} />
+              {peakPt && <g><circle cx={peakPt[0]} cy={peakPt[1]} r="6" fill="rgba(245,158,11,0.28)" /><circle cx={peakPt[0]} cy={peakPt[1]} r="3" fill="#F59E0B" /></g>}
             </svg>
           </div>
         )}
 
-        {/* Verdict */}
         {verdict && (
           <div className="rounded-2xl bg-white/[0.04] border border-white/[0.1] p-5 space-y-3.5">
-            <div>
-              <div className="text-sm font-semibold text-white">{verdict.rating}</div>
-              <div className="text-xs text-zinc-400 mt-0.5">{verdict.summary}</div>
-            </div>
+            <div><div className="text-sm font-semibold text-white">{verdict.rating}</div><div className="text-xs text-zinc-400 mt-0.5">{verdict.summary}</div></div>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-              {[
-                { label: '1080P 流媒体', ok: verdict.tiers.p1080Web },
-                { label: '1080P 原盘 Remux', ok: verdict.tiers.p1080Remux },
-                { label: '4K 流媒体', ok: verdict.tiers.p4kWeb },
-                { label: '4K 原盘 Remux', ok: verdict.tiers.p4kRemux },
-              ].map((t) => (
-                <div
-                  key={t.label}
-                  className={`flex items-center gap-2 px-3.5 py-2.5 rounded-xl border text-xs ${
-                    t.ok
-                      ? 'bg-emerald-500/10 border-emerald-400/30 text-emerald-200'
-                      : 'bg-white/[0.02] border-white/[0.06] text-zinc-500'
-                  }`}
-                >
-                  {t.ok ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                  ) : (
-                    <XCircle className="w-4 h-4 text-zinc-600 shrink-0" />
-                  )}
-                  <span>{t.label}</span>
+              {([['1080P 流媒体', verdict.tiers.p1080Web], ['1080P 原盘 Remux', verdict.tiers.p1080Remux], ['4K 流媒体', verdict.tiers.p4kWeb], ['4K 原盘 Remux', verdict.tiers.p4kRemux]] as const).map(([l, ok]) => (
+                <div key={l} className={`flex items-center gap-2 px-3.5 py-2.5 rounded-xl border text-xs ${ok ? 'bg-emerald-500/10 border-emerald-400/30 text-emerald-200' : 'bg-white/[0.02] border-white/[0.06] text-zinc-500'}`}>
+                  {ok ? <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" /> : <XCircle className="w-4 h-4 text-zinc-600 shrink-0" />}<span>{l}</span>
                 </div>
               ))}
             </div>
@@ -328,48 +187,24 @@ export const SpeedTestPage: React.FC = () => {
         )}
       </div>
 
-      {/* Benchmark History */}
       <div className="cinema-surface rounded-3xl p-6 space-y-4">
         <div className="text-sm font-semibold text-white">历史节点测速记录</div>
-        {history.length === 0 ? (
-          <div className="text-xs text-zinc-500 py-6 text-center">暂无历史测速记录</div>
-        ) : (
+        {history.length === 0 ? <div className="text-xs text-zinc-500 py-6 text-center">暂无历史测速记录</div> : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
-              <thead className="text-zinc-500 border-b border-white/[0.07]">
-                <tr>
-                  <th className="py-2.5 pr-3 font-normal">时间</th>
-                  <th className="py-2.5 pr-3 font-normal">节点备注</th>
-                  <th className="py-2.5 pr-3 font-normal">延迟</th>
-                  <th className="py-2.5 pr-3 font-normal">单线程</th>
-                  <th className="py-2.5 pr-3 font-normal">4 线程</th>
-                  <th className="py-2.5 pr-3 font-normal">评估</th>
-                  <th className="py-2.5 text-right font-normal">删除</th>
-                </tr>
+              <thead className="text-zinc-400 border-b border-white/[0.07]">
+                <tr><th className="py-2.5 pr-3 font-normal">时间</th><th className="py-2.5 pr-3 font-normal">节点备注</th><th className="py-2.5 pr-3 font-normal">延迟</th><th className="py-2.5 pr-3 font-normal">单线程</th><th className="py-2.5 pr-3 font-normal">4 线程</th><th className="py-2.5 pr-3 font-normal">评估</th><th className="py-2.5 text-right font-normal">删除</th></tr>
               </thead>
               <tbody className="divide-y divide-white/[0.05] text-zinc-200 tabular-nums">
                 {history.map((r) => (
                   <tr key={r.id} className="hover:bg-white/[0.02]">
-                    <td className="py-3 pr-3 text-zinc-400 whitespace-nowrap">
-                      {new Date(r.createdAt).toLocaleString()}
-                    </td>
+                    <td className="py-3 pr-3 text-zinc-400 whitespace-nowrap">{new Date(r.createdAt).toLocaleString()}</td>
                     <td className="py-3 pr-3 font-medium">{r.note || '--'}</td>
                     <td className="py-3 pr-3">{r.pingMs} ms</td>
-                    <td className="py-3 pr-3 text-white">
-                      {r.singleThreadMbps} Mbps ({(r.singleThreadMbps / 8).toFixed(1)} MB/s)
-                    </td>
-                    <td className="py-3 pr-3 text-emerald-300">
-                      {r.multiThreadMbps} Mbps ({(r.multiThreadMbps / 8).toFixed(1)} MB/s)
-                    </td>
+                    <td className="py-3 pr-3 text-white">{r.singleThreadMbps} Mbps ({(r.singleThreadMbps / 8).toFixed(1)} MB/s)</td>
+                    <td className="py-3 pr-3 text-emerald-300">{r.multiThreadMbps} Mbps ({(r.multiThreadMbps / 8).toFixed(1)} MB/s)</td>
                     <td className="py-3 pr-3 text-zinc-300">{r.rating}</td>
-                    <td className="py-3 text-right">
-                      <button
-                        onClick={() => void handleDeleteRecord(r.id)}
-                        className="p-1.5 rounded-full text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10 transition"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </td>
+                    <td className="py-3 text-right"><button type="button" aria-label={`删除 ${r.note || '测速记录'}`} onClick={() => void delRec(r.id)} className="p-2 rounded-full text-zinc-400 hover:text-rose-400 hover:bg-rose-500/10 transition"><Trash2 className="w-3.5 h-3.5" /></button></td>
                   </tr>
                 ))}
               </tbody>

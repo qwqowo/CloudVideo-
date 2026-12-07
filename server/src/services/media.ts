@@ -1,520 +1,279 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
+import { createLimiter, resolveSafePath, resolveSafeRealPath } from '../types.js';
+
+export { resolveSafePath, resolveSafeRealPath };
 
 const execFileAsync = promisify(execFile);
-
-export const VIDEO_EXTENSIONS = new Set([
-  '.mp4',
-  '.mkv',
-  '.webm',
-  '.mov',
-  '.m4v',
-  '.avi',
-  '.ts',
-  '.m2ts',
-  '.flv',
-  '.wmv',
-]);
-
+export const VIDEO_EXTENSIONS = new Set(['.mp4', '.mkv', '.webm', '.mov', '.m4v', '.avi', '.ts', '.m2ts', '.flv', '.wmv']);
 export const SUBTITLE_EXTENSIONS = new Set(['.srt', '.vtt', '.ass', '.ssa']);
 
-export interface AudioTrack {
-  index: number; // stream index among audio tracks (0, 1, ...)
-  streamIndex: number;
-  codec: string;
-  language: string;
-  title: string;
-  channels: number;
-}
-
-export interface SubtitleTrack {
-  id: string; // "emb:0" or "ext:0"
-  source: 'embedded' | 'external';
-  streamIndex?: number;
-  externalPath?: string;
-  codec: string;
-  language: string;
-  title: string;
-}
-
+export interface AudioTrack { index: number; streamIndex: number; codec: string; language: string; title: string; channels: number }
+export interface SubtitleTrack { id: string; source: 'embedded' | 'external'; streamIndex?: number; externalPath?: string; codec: string; language: string; title: string }
 export interface MediaProbeResult {
-  durationSec: number;
-  bitrateBps: number;
-  width: number;
-  height: number;
-  videoCodec: string;
-  audioCodec: string;
-  container: string;
-  canDirectPlay: boolean;
-  recommendedMode: 'direct' | 'remux';
-  requiredMbps: number;
-  audioTracks: AudioTrack[];
-  subtitles: SubtitleTrack[];
+  durationSec: number; bitrateBps: number; width: number; height: number; videoCodec: string; audioCodec: string; container: string;
+  canDirectPlay: boolean; recommendedMode: 'direct' | 'remux'; requiredMbps: number; audioTracks: AudioTrack[]; subtitles: SubtitleTrack[];
 }
 
-interface CacheEntry {
-  mtimeMs: number;
-  size: number;
-  result: MediaProbeResult;
+const MIME_MAP: Record<string, string> = {
+  '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime',
+  '.mkv': 'video/x-matroska', '.ts': 'video/mp2t', '.m2ts': 'video/mp2t', '.avi': 'video/x-msvideo',
+};
+const TEXT_SUB_CODECS = new Set(['subrip', 'srt', 'ass', 'ssa', 'webvtt', 'mov_text', 'text']);
+const FFMPEG_SAFE = ['-nostdin', '-hide_banner', '-loglevel', 'error', '-protocol_whitelist', 'file,pipe'];
+const utf8Fatal = new TextDecoder('utf-8', { fatal: true }), utf16Le = new TextDecoder('utf-16le'), utf16Be = new TextDecoder('utf-16be'), gb18030 = new TextDecoder('gb18030');
+
+const mediaLimiter = createLimiter(2);
+const probeCache = new Map<string, { mtimeMs: number; size: number; result: MediaProbeResult }>();
+const probeInflight = new Map<string, Promise<MediaProbeResult>>();
+export const activeFfmpegProcesses = new Set<ChildProcess>();
+const remuxByKey = new Map<string, ChildProcess>();
+
+function killProc(proc: ChildProcess): void {
+  activeFfmpegProcesses.delete(proc);
+  if (!proc.killed) { try { proc.kill('SIGKILL'); } catch { /* ignore */ } }
+}
+export function killAllFfmpeg(): void {
+  for (const proc of activeFfmpegProcesses) killProc(proc);
+  activeFfmpegProcesses.clear(); remuxByKey.clear();
 }
 
-const probeCache = new Map<string, CacheEntry>();
-
-export function isVideoFile(filePath: string): boolean {
-  return VIDEO_EXTENSIONS.has(path.extname(filePath).toLowerCase());
-}
-
-export function getMimeType(filePath: string): string {
-  const ext = path.extname(filePath).toLowerCase();
-  switch (ext) {
-    case '.mp4':
-    case '.m4v':
-      return 'video/mp4';
-    case '.webm':
-      return 'video/webm';
-    case '.mov':
-      return 'video/quicktime';
-    case '.mkv':
-      return 'video/x-matroska';
-    case '.ts':
-    case '.m2ts':
-      return 'video/mp2t';
-    case '.avi':
-      return 'video/x-msvideo';
-    default:
-      return 'application/octet-stream';
+export function spawnManagedRemux(opts: {
+  key: string; filePath: string; startSec: number; audioIdx: number; videoCodec?: string; audioTrack?: AudioTrack;
+}): { proc: ChildProcess; cleanup: () => void } {
+  const prev = remuxByKey.get(opts.key);
+  if (prev) { remuxByKey.delete(opts.key); killProc(prev); }
+  while (remuxByKey.size >= 4) {
+    const oldest = remuxByKey.keys().next().value;
+    if (!oldest) break;
+    const p = remuxByKey.get(oldest); remuxByKey.delete(oldest); if (p) killProc(p);
   }
+  const args = [...FFMPEG_SAFE, '-threads', '2'];
+  if (opts.startSec > 0) args.push('-ss', opts.startSec.toFixed(3));
+  args.push('-i', opts.filePath, '-map', '0:v:0', '-map', `0:a:${opts.audioIdx}?`, '-c:v', 'copy');
+  const vc = (opts.videoCodec || '').toLowerCase(), ac = (opts.audioTrack?.codec || '').toLowerCase();
+  if (vc === 'hevc' || vc === 'h265') args.push('-tag:v', 'hvc1');
+  args.push(...(ac === 'aac' && (opts.audioTrack?.channels || 2) <= 2 ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '192k', '-ac', '2']));
+  args.push('-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1');
+  const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  activeFfmpegProcesses.add(proc); remuxByKey.set(opts.key, proc); proc.stderr?.resume();
+  const detach = () => { if (remuxByKey.get(opts.key) === proc) remuxByKey.delete(opts.key); activeFfmpegProcesses.delete(proc); };
+  proc.once('exit', detach); proc.on('error', detach);
+  return { proc, cleanup: () => { detach(); killProc(proc); } };
 }
 
-export function resolveSafePath(downloadDir: string, relativePath: string): string {
-  const root = path.resolve(downloadDir);
-  const cleaned = relativePath.replace(/^[/\\]+/, '');
-  const resolved = path.resolve(root, cleaned);
-  if (resolved !== root && !resolved.startsWith(root + path.sep)) {
-    throw new Error('Invalid file path: path traversal detected');
-  }
-  return resolved;
-}
-
+export const isVideoFile = (filePath: string): boolean => VIDEO_EXTENSIONS.has(path.extname(filePath).toLowerCase());
+export const getMimeType = (filePath: string): string => MIME_MAP[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
 export function canBrowserDirectPlay(ext: string, videoCodec: string, audioCodec: string): boolean {
-  const e = ext.toLowerCase();
-  const vc = videoCodec.toLowerCase();
-  const ac = audioCodec.toLowerCase();
-
-  const containerOk = e === '.mp4' || e === '.m4v' || e === '.webm' || e === '.mov';
-  if (!containerOk) return false;
-
-  const videoOk = vc === 'h264' || vc === 'vp8' || vc === 'vp9' || vc === 'av1' || vc === '';
-  const audioOk =
-    ac === '' ||
-    ac === 'aac' ||
-    ac === 'mp3' ||
-    ac === 'opus' ||
-    ac === 'vorbis' ||
-    ac === 'flac';
-
-  return videoOk && audioOk;
+  const e = ext.toLowerCase(), vc = videoCodec.toLowerCase(), ac = audioCodec.toLowerCase();
+  return (e === '.mp4' || e === '.m4v' || e === '.webm' || e === '.mov')
+    && (!vc || vc === 'h264' || vc === 'vp8' || vc === 'vp9' || vc === 'av1')
+    && (!ac || ac === 'aac' || ac === 'mp3' || ac === 'opus' || ac === 'vorbis' || ac === 'flac');
 }
 
 async function discoverExternalSubtitles(videoPath: string): Promise<SubtitleTrack[]> {
-  const dir = path.dirname(videoPath);
-  const baseName = path.basename(videoPath, path.extname(videoPath)).toLowerCase();
-  const subs: SubtitleTrack[] = [];
-
-  try {
-    const entries = await fs.readdir(dir, { withFileTypes: true });
-    let idx = 0;
-    for (const entry of entries) {
-      if (!entry.isFile()) continue;
-      const ext = path.extname(entry.name).toLowerCase();
-      if (!SUBTITLE_EXTENSIONS.has(ext)) continue;
-      const lower = entry.name.toLowerCase();
-      if (!lower.startsWith(baseName) && entries.filter((e) => isVideoFile(e.name)).length > 1) {
-        continue;
-      }
-      subs.push({
-        id: `ext:${idx++}`,
-        source: 'external',
-        externalPath: path.join(dir, entry.name),
-        codec: ext.slice(1),
-        language: 'ext',
-        title: entry.name,
-      });
-    }
-  } catch {
-    // ignore directory read errors
+  const dir = path.dirname(videoPath), base = path.basename(videoPath, path.extname(videoPath)).toLowerCase(), subs: SubtitleTrack[] = [];
+  const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => null);
+  if (!entries) return subs;
+  const multiVideo = entries.filter((e) => e.isFile() && isVideoFile(e.name)).length > 1;
+  let idx = 0;
+  for (const e of entries) {
+    const ext = e.isFile() ? path.extname(e.name).toLowerCase() : '';
+    if (!SUBTITLE_EXTENSIONS.has(ext) || (multiVideo && !e.name.toLowerCase().startsWith(base))) continue;
+    subs.push({ id: `ext:${idx++}`, source: 'external', externalPath: path.join(dir, e.name), codec: ext.slice(1), language: 'ext', title: e.name });
   }
-
   return subs;
 }
 
-const TEXT_SUB_CODECS = new Set(['subrip', 'srt', 'ass', 'ssa', 'webvtt', 'mov_text', 'text']);
-
 export async function probeMedia(filePath: string): Promise<MediaProbeResult> {
-  const stat = await fs.stat(filePath);
-  const cached = probeCache.get(filePath);
-  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-    return cached.result;
-  }
-
-  const { stdout } = await execFileAsync(
-    'ffprobe',
-    ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', filePath],
-    { maxBuffer: 8 * 1024 * 1024, timeout: 15000 }
-  );
-
-  const data = JSON.parse(stdout) as {
-    format?: { duration?: string; bit_rate?: string; format_name?: string };
-    streams?: Array<{
-      index: number;
-      codec_type?: string;
-      codec_name?: string;
-      width?: number;
-      height?: number;
-      channels?: number;
-      tags?: Record<string, string>;
-    }>;
-  };
-
-  const streams = data.streams || [];
-  const videoStream = streams.find((s) => s.codec_type === 'video');
-  const audioStreams = streams.filter((s) => s.codec_type === 'audio');
-  const subStreams = streams.filter(
-    (s) => s.codec_type === 'subtitle' && TEXT_SUB_CODECS.has((s.codec_name || '').toLowerCase())
-  );
-
-  const durationSec = Number(data.format?.duration || 0) || 0;
-  let bitrateBps = Number(data.format?.bit_rate || 0) || 0;
-  if (!bitrateBps && durationSec > 0 && stat.size > 0) {
-    bitrateBps = Math.round((stat.size * 8) / durationSec);
-  }
-
-  const videoCodec = videoStream?.codec_name || '';
-  const primaryAudioCodec = audioStreams[0]?.codec_name || '';
-  const ext = path.extname(filePath).toLowerCase();
-  const direct = canBrowserDirectPlay(ext, videoCodec, primaryAudioCodec);
-
-  const audioTracks: AudioTrack[] = audioStreams.map((s, idx) => ({
-    index: idx,
-    streamIndex: s.index,
-    codec: s.codec_name || 'unknown',
-    language: s.tags?.language || 'und',
-    title: s.tags?.title || `音轨 ${idx + 1} (${s.tags?.language || s.codec_name || 'Audio'})`,
-    channels: s.channels || 2,
-  }));
-
-  const embeddedSubs: SubtitleTrack[] = subStreams.map((s, idx) => ({
-    id: `emb:${idx}`,
-    source: 'embedded',
-    streamIndex: s.index,
-    codec: s.codec_name || 'subrip',
-    language: s.tags?.language || 'und',
-    title: s.tags?.title || `内封字幕 ${idx + 1} (${s.tags?.language || s.codec_name})`,
-  }));
-
-  const externalSubs = await discoverExternalSubtitles(filePath);
-
-  const result: MediaProbeResult = {
-    durationSec,
-    bitrateBps,
-    width: videoStream?.width || 0,
-    height: videoStream?.height || 0,
-    videoCodec,
-    audioCodec: primaryAudioCodec,
-    container: ext.replace(/^\./, '') || data.format?.format_name || 'unknown',
-    canDirectPlay: direct,
-    recommendedMode: 'direct',
-    requiredMbps: Number(((bitrateBps / 1_000_000) * 1.25).toFixed(2)),
-    audioTracks,
-    subtitles: [...externalSubs, ...embeddedSubs],
-  };
-
-  if (probeCache.size > 200) {
-    const firstKey = probeCache.keys().next().value;
-    if (firstKey) probeCache.delete(firstKey);
-  }
-  probeCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, result });
-
-  return result;
+  const stat = await fs.stat(filePath), cached = probeCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) { probeCache.delete(filePath); probeCache.set(filePath, cached); return cached.result; }
+  const key = `${filePath}:${stat.mtimeMs}:${stat.size}`, inflight = probeInflight.get(key);
+  if (inflight) return inflight;
+  const job = mediaLimiter(async () => {
+    const { stdout } = await execFileAsync('ffprobe', ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', filePath], { maxBuffer: 8 * 1024 * 1024, timeout: 15000 });
+    const data = JSON.parse(stdout) as { format?: any; streams?: any[] }, streams = data.streams || [];
+    const vs = streams.find((s) => s.codec_type === 'video'), aStreams = streams.filter((s) => s.codec_type === 'audio');
+    const sStreams = streams.filter((s) => s.codec_type === 'subtitle' && TEXT_SUB_CODECS.has((s.codec_name || '').toLowerCase()));
+    const durationSec = Number(data.format?.duration || 0) || 0;
+    const bitrateBps = Number(data.format?.bit_rate || 0) || (durationSec > 0 && stat.size > 0 ? Math.round((stat.size * 8) / durationSec) : 0);
+    const videoCodec = vs?.codec_name || '', audioCodec = aStreams[0]?.codec_name || '', ext = path.extname(filePath).toLowerCase();
+    const result: MediaProbeResult = {
+      durationSec, bitrateBps, width: vs?.width || 0, height: vs?.height || 0, videoCodec, audioCodec,
+      container: ext.replace(/^\./, '') || data.format?.format_name || 'unknown',
+      canDirectPlay: canBrowserDirectPlay(ext, videoCodec, audioCodec), recommendedMode: 'direct',
+      requiredMbps: Number(((bitrateBps / 1_000_000) * 1.25).toFixed(2)),
+      audioTracks: aStreams.map((s, idx) => ({
+        index: idx, streamIndex: s.index, codec: s.codec_name || 'unknown', channels: s.channels || 2,
+        language: s.tags?.language || 'und', title: s.tags?.title || `音轨 ${idx + 1} (${s.tags?.language || s.codec_name || 'Audio'})`,
+      })),
+      subtitles: [
+        ...(await discoverExternalSubtitles(filePath)),
+        ...sStreams.map((s, idx) => ({
+          id: `emb:${idx}`, source: 'embedded' as const, streamIndex: s.index, codec: s.codec_name || 'subrip',
+          language: s.tags?.language || 'und', title: s.tags?.title || `内封字幕 ${idx + 1} (${s.tags?.language || s.codec_name})`,
+        })),
+      ],
+    };
+    if (probeCache.size >= 200) { const first = probeCache.keys().next().value; if (first) probeCache.delete(first); }
+    probeCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, result });
+    return result;
+  }).finally(() => probeInflight.delete(key));
+  probeInflight.set(key, job);
+  return job;
 }
 
-export async function extractVideoThumbnail(
-  videoPath: string,
-  outputJpgPath: string,
-  slot: 0 | 1 | 2 = 0
-): Promise<boolean> {
+export async function extractVideoThumbnail(videoPath: string, outputJpgPath: string, slot: 0 | 1 | 2 = 0): Promise<boolean> {
   await fs.mkdir(path.dirname(outputJpgPath), { recursive: true });
-
-  let durationSec = 0;
-  try {
-    const p = await probeMedia(videoPath);
-    durationSec = p.durationSec;
-  } catch {
-    durationSec = 0;
-  }
-
-  const slotRatios: Record<0 | 1 | 2, number> = { 0: 0.15, 1: 0.48, 2: 0.78 };
-  const targetSeek =
-    durationSec > 10
-      ? Math.max(2, Math.min(durationSec - 1, Math.round(durationSec * slotRatios[slot])))
-      : slot === 0
-      ? Math.min(1, Math.floor(durationSec * 0.2))
-      : Math.min(Math.max(0, durationSec - 0.5), Math.round(durationSec * slotRatios[slot]));
-
-  const tryExtract = async (seekSec: number, smartFilter: boolean): Promise<boolean> => {
-    try {
-      const args = ['-y', '-hide_banner', '-loglevel', 'error'];
-      if (seekSec > 0) {
-        args.push('-ss', String(seekSec));
-      }
-      const vf = smartFilter
-        ? 'thumbnail=n=24,scale=640:-2:force_original_aspect_ratio=decrease'
-        : 'scale=640:-2:force_original_aspect_ratio=decrease';
-      args.push('-i', videoPath, '-frames:v', '1', '-vf', vf, '-q:v', '4', outputJpgPath);
-      await execFileAsync('ffmpeg', args, { timeout: 14000 });
-      const st = await fs.stat(outputJpgPath).catch(() => null);
-      return Boolean(st && st.size > 512);
-    } catch {
+  const durationSec = await probeMedia(videoPath).then((p) => p.durationSec).catch(() => 0);
+  const ratio = slot === 1 ? 0.48 : slot === 2 ? 0.78 : 0.15;
+  const targetSeek = durationSec > 10 ? Math.max(2, Math.min(durationSec - 1, Math.round(durationSec * ratio)))
+    : slot === 0 ? Math.min(1, Math.floor(durationSec * 0.2)) : Math.min(Math.max(0, durationSec - 0.5), Math.round(durationSec * ratio));
+  const tmpOut = `${outputJpgPath}.${process.pid}.${Date.now()}.tmp.jpg`;
+  return mediaLimiter(async () => {
+    const run = async (seekSec: number, keyOnly: boolean): Promise<boolean> => {
+      try {
+        const args = [...FFMPEG_SAFE, '-y', '-threads', '2', ...(seekSec > 0 ? ['-ss', String(seekSec)] : []), ...(keyOnly ? ['-skip_frame', 'nokey'] : []), '-i', videoPath, '-frames:v', '1', '-vf', 'scale=640:-2:force_original_aspect_ratio=decrease', '-q:v', '4', tmpOut];
+        await execFileAsync('ffmpeg', args, { timeout: 12000 });
+        const st = await fs.stat(tmpOut).catch(() => null);
+        if (st && st.size > 512) { await fs.rename(tmpOut, outputJpgPath); return true; }
+      } catch { /* ignore */ }
+      await fs.unlink(tmpOut).catch(() => {});
       return false;
-    }
-  };
-
-  if (durationSec >= 12 && (await tryExtract(targetSeek, true))) return true;
-  if (await tryExtract(targetSeek, false)) return true;
-  if (targetSeek > 0 && (await tryExtract(0, false))) return true;
-  return false;
+    };
+    return (durationSec >= 12 && (await run(targetSeek, true))) || (await run(targetSeek, false)) || (targetSeek > 0 && (await run(0, false)));
+  });
 }
 
-interface VttCue {
-  startMs: number;
-  endMs: number;
-  settings: string;
-  lines: string[];
-  normKey: string;
+// ---- O(N) Pure-TS SRT/ASS/WebVTT Parser & Sanitizer (Zero FFmpeg Spawn, ReDoS-Free) ----
+interface VttCue { startMs: number; endMs: number; settings: string; lines: string[]; normKey: string }
+const ENTITIES: Record<string, string> = { nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'", apos: "'" };
+const TIME_RE = /^(\d{1,2}:\d{2}:\d{2}[.,]\d{1,3}|\d{1,2}:\d{2}[.,]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}:\d{2}[.,]\d{1,3}|\d{1,2}:\d{2}[.,]\d{1,3})(.*)$/;
+const DRAW_TOK_RE = /^(?:[mnlbspc]|-?\d+(?:\.\d+)?)$/i;
+const pad = (n: number, w = 2) => String(n).padStart(w, '0');
+
+function parseTsMs(ts: string): number {
+  const s = ts.trim(), c1 = s.indexOf(':');
+  if (c1 < 0) return -1;
+  const c2 = s.indexOf(':', c1 + 1), hr = c2 >= 0 ? parseInt(s.slice(0, c1), 10) : 0;
+  const min = parseInt(c2 >= 0 ? s.slice(c1 + 1, c2) : s.slice(0, c1), 10);
+  const sec = parseFloat((c2 >= 0 ? s.slice(c2 + 1) : s.slice(c1 + 1)).replace(',', '.'));
+  return Number.isFinite(hr) && Number.isFinite(min) && Number.isFinite(sec) ? Math.max(0, Math.round((hr * 3600 + min * 60 + sec) * 1000)) : -1;
 }
 
-function parseVttTimestampMs(ts: string): number {
-  const clean = ts.trim().replace(',', '.');
-  const parts = clean.split(':');
-  if (parts.length < 2 || parts.length > 3) return -1;
-  const sec = parseFloat(parts.pop() || '0');
-  const min = parseInt(parts.pop() || '0', 10);
-  const hr = parts.length > 0 ? parseInt(parts.pop() || '0', 10) : 0;
-  if (!Number.isFinite(sec) || !Number.isFinite(min) || !Number.isFinite(hr)) return -1;
-  return Math.max(0, Math.round((hr * 3600 + min * 60 + sec) * 1000));
-}
-
-function formatVttTimestampMs(ms: number): string {
-  const clamped = Math.max(0, Math.round(ms));
-  const h = Math.floor(clamped / 3_600_000);
-  const m = Math.floor((clamped % 3_600_000) / 60_000);
-  const s = Math.floor((clamped % 60_000) / 1000);
-  const rem = clamped % 1000;
-  const pad2 = (n: number) => String(n).padStart(2, '0');
-  const pad3 = (n: number) => String(n).padStart(3, '0');
-  return `${pad2(h)}:${pad2(m)}:${pad2(s)}.${pad3(rem)}`;
-}
+const fmtTsMs = (ms: number): string => {
+  const c = Math.max(0, Math.round(ms));
+  return `${pad(Math.floor(c / 3_600_000))}:${pad(Math.floor((c % 3_600_000) / 60_000))}:${pad(Math.floor((c % 60_000) / 1000))}.${pad(c % 1000, 3)}`;
+};
 
 function isAssVectorDrawingLine(line: string): boolean {
-  return /^m\s+-?\d+(?:\.\d+)?\s+-?\d+(?:\.\d+)?(?:\s+[lbspc]\s+(?:-?\d+(?:\.\d+)?\s*)+)+$/i.test(
-    line.trim()
-  );
+  const t = line.trim();
+  if (t.length < 7 || (t[0] !== 'm' && t[0] !== 'M')) return false;
+  const toks = t.split(/\s+/);
+  if (toks.length < 5 || toks[0].toLowerCase() !== 'm') return false;
+  let hasCmd = false, nums = 0;
+  for (let i = 1; i < toks.length; i++) {
+    const tk = toks[i];
+    if (!DRAW_TOK_RE.test(tk)) return false;
+    if (tk.length === 1 && tk >= 'A') { if ('lbspc'.includes(tk.toLowerCase())) hasCmd = true; } else nums++;
+  }
+  return hasCmd && nums >= 4;
 }
 
-function cleanCueText(rawText: string): { lines: string[]; alignTop: boolean } {
-  // Detect ASS top alignment tags before stripping override blocks
-  const alignTop = /\{[^}]*\\an[789][^}]*\}/i.test(rawText);
-
-  let text = rawText
-    // Remove ASS vector drawing blocks {\p1}...{\p0}
-    .replace(/\{[^}]*\\p[1-9][^}]*\}[\s\S]*?(?:\{[^}]*\\p0[^}]*\}|$)/gi, '')
-    // Strip ALL remaining ASS override blocks including empty {}
-    .replace(/\{[^}]*\}/g, '')
-    // Replace ASS escape sequences
-    .replace(/\\N|\\n/g, '\n')
-    .replace(/\\h/g, ' ')
-    // Strip HTML/VTT style wrapper tags that interfere with clean typography
+function pushCleanCue(out: VttCue[], startMs: number, endMs: number, raw: string, extraSettings = ''): void {
+  if (startMs < 0 || endMs <= startMs) return;
+  const alignTop = /\{[^}]*\\an[789][^}]*\}/i.test(raw);
+  const text = raw.replace(/\{[^}]*\\p[1-9][^}]*\}[\s\S]*?(?:\{[^}]*\\p0[^}]*\}|$)/gi, '')
+    .replace(/\{[^}]*\}/g, '').replace(/\\N|\\n/g, '\n').replace(/\\h/g, ' ')
     .replace(/<\/?(?:font|c|b|i|u|ruby|rt|span)[^>]*>/gi, '')
-    // Decode common HTML entities
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'");
-
-  const rawLines = text
-    .split(/\r?\n/)
-    .map((l) => l.replace(/\s+/g, ' ').trim())
-    .filter((l) => l.length > 0 && !isAssVectorDrawingLine(l));
-
-  // Deduplicate identical lines inside the same cue
-  const dedupLines: string[] = [];
-  const seen = new Set<string>();
-  for (const line of rawLines) {
+    .replace(/&(nbsp|amp|lt|gt|quot|#39|apos);/gi, (m, k: string) => ENTITIES[k.toLowerCase()] ?? m);
+  const lines: string[] = [], seen = new Set<string>();
+  for (const part of text.split(/\r?\n/)) {
+    const line = part.replace(/\s+/g, ' ').trim();
+    if (!line || isAssVectorDrawingLine(line)) continue;
     const key = line.replace(/\s+/g, '').toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      dedupLines.push(line);
-    }
+    if (!seen.has(key)) { seen.add(key); lines.push(line); }
   }
-
-  return { lines: dedupLines, alignTop };
+  if (!lines.length) return;
+  const settings = alignTop || /\bline:\s*(?:[0-9]|1[0-9]|20)%/i.test(extraSettings) ? 'line:6%' : '';
+  out.push({ startMs, endMs, settings, lines, normKey: lines.join('\n').replace(/\s+/g, '').toLowerCase() });
 }
 
-/**
- * Cleans ASS/SRT-to-WebVTT conversion artifacts:
- * - Strips empty `{}` and stray ASS override tags / vector drawings
- * - Collapses layered anime shadow/glow/border duplicate cues at overlapping timestamps
- * - Merges contiguous frame-by-frame animation spam cues with identical text
- * - Preserves top-aligned signs/notes (`{\an7|8|9}`) cleanly at `line:6%`
- */
-export function sanitizeAndDeduplicateWebVtt(rawVtt: string): string {
-  const normalized = rawVtt.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  const blocks = normalized.split(/\n{2,}/);
-  const parsedCues: VttCue[] = [];
-
-  for (const block of blocks) {
-    const lines = block.split('\n');
-    const timeIdx = lines.findIndex((l) => l.includes('-->'));
-    if (timeIdx === -1) continue;
-
-    const timeLine = lines[timeIdx].trim();
-    const timeMatch = timeLine.match(
-      /^(\d{1,2}:\d{2}:\d{2}[.,]\d{3}|\d{2}:\d{2}[.,]\d{3})\s*-->\s*(\d{1,2}:\d{2}:\d{2}[.,]\d{3}|\d{2}:\d{2}[.,]\d{3})(.*)$/
-    );
-    if (!timeMatch) continue;
-
-    const startMs = parseVttTimestampMs(timeMatch[1]);
-    const endMs = parseVttTimestampMs(timeMatch[2]);
-    if (startMs < 0 || endMs <= startMs) continue;
-
-    const rawSettings = (timeMatch[3] || '').trim();
-    const payload = lines.slice(timeIdx + 1).join('\n');
-    const { lines: cleanLines, alignTop } = cleanCueText(payload);
-    if (cleanLines.length === 0) continue;
-
-    // Strip messy FFmpeg absolute pixel positions but preserve clean top alignment
-    let settings = '';
-    if (alignTop || /\bline:\s*(?:[0-9]|1[0-9]|20)%/i.test(rawSettings)) {
-      settings = 'line:6%';
-    }
-
-    const normKey = cleanLines.join('\n').replace(/\s+/g, '').toLowerCase();
-    parsedCues.push({ startMs, endMs, settings, lines: cleanLines, normKey });
+function finalizeCues(cues: VttCue[]): string {
+  cues.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+  const merged: VttCue[] = [], lastByKey = new Map<string, VttCue>();
+  for (const cue of cues) {
+    const prev = lastByKey.get(cue.normKey);
+    if (prev && cue.startMs <= prev.endMs + 350) {
+      if (cue.endMs > prev.endMs) prev.endMs = cue.endMs;
+      if (!prev.settings && cue.settings) prev.settings = cue.settings;
+    } else { const copy = { ...cue }; merged.push(copy); lastByKey.set(cue.normKey, copy); }
   }
-
-  // Sort chronologically
-  parsedCues.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
-
-  // Deduplicate overlapping & contiguous identical cues (fixes 3x layered ASS effects & animation spam)
-  const merged: VttCue[] = [];
-  for (const cue of parsedCues) {
-    let matchedExisting = false;
-    for (let i = merged.length - 1; i >= 0; i--) {
-      const prev = merged[i];
-      if (cue.startMs > prev.endMs + 400) {
-        // Because cues are sorted by startMs, only stop if far enough back
-        if (cue.startMs - prev.startMs > 30_000) break;
-        continue;
-      }
-      if (prev.normKey === cue.normKey && cue.startMs <= prev.endMs + 350) {
-        prev.endMs = Math.max(prev.endMs, cue.endMs);
-        if (!prev.settings && cue.settings) prev.settings = cue.settings;
-        matchedExisting = true;
-        break;
-      }
-    }
-    if (!matchedExisting) {
-      merged.push({ ...cue });
-    }
-  }
-
-  const out: string[] = ['WEBVTT', ''];
-  for (const cue of merged) {
-    const header = `${formatVttTimestampMs(cue.startMs)} --> ${formatVttTimestampMs(cue.endMs)}${
-      cue.settings ? ` ${cue.settings}` : ''
-    }`;
-    out.push(header);
-    out.push(...cue.lines);
-    out.push('');
-  }
+  const out = ['WEBVTT', ''];
+  for (const c of merged) out.push(`${fmtTsMs(c.startMs)} --> ${fmtTsMs(c.endMs)}${c.settings ? ` ${c.settings}` : ''}`, ...c.lines, '');
   return out.join('\n');
 }
 
-export async function extractSubtitleToCleanVtt(
-  inputPath: string,
-  streamIndex?: number
-): Promise<string> {
-  const ext = path.extname(inputPath).toLowerCase();
-  if (streamIndex === undefined && ext === '.vtt') {
-    const raw = await fs.readFile(inputPath, 'utf8');
-    return sanitizeAndDeduplicateWebVtt(raw);
+export function sanitizeAndDeduplicateWebVtt(rawVtt: string): string {
+  const cues: VttCue[] = [];
+  for (const block of rawVtt.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split(/\n{2,}/)) {
+    const lines = block.split('\n');
+    if (/^(?:NOTE|STYLE|REGION)\b/i.test(lines[0].trim())) continue;
+    const ti = lines.findIndex((l) => l.includes('-->')), m = ti >= 0 ? TIME_RE.exec(lines[ti].trim()) : null;
+    if (m) pushCleanCue(cues, parseTsMs(m[1]), parseTsMs(m[2]), lines.slice(ti + 1).join('\n'), m[3] || '');
   }
-
-  const args = ['-hide_banner', '-loglevel', 'error', '-i', inputPath];
-  if (streamIndex !== undefined) {
-    args.push('-map', `0:${streamIndex}`);
-  }
-  args.push('-f', 'webvtt', 'pipe:1');
-
-  const { stdout } = await execFileAsync('ffmpeg', args, {
-    maxBuffer: 16 * 1024 * 1024,
-    timeout: 25000,
-  });
-  return sanitizeAndDeduplicateWebVtt(stdout);
+  return finalizeCues(cues);
 }
 
-export function decodeSubtitleBufferToUtf8(buffer: Buffer): string {
-  if (buffer.length >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) {
-    return buffer.subarray(3).toString('utf8');
-  }
-  if (buffer.length >= 2 && buffer[0] === 0xff && buffer[1] === 0xfe) {
-    return new TextDecoder('utf-16le').decode(buffer.subarray(2));
-  }
-  if (buffer.length >= 2 && buffer[0] === 0xfe && buffer[1] === 0xff) {
-    return new TextDecoder('utf-16be').decode(buffer.subarray(2));
-  }
-  try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(buffer);
-  } catch {
-    try {
-      // GB18030 is a superset of GBK & GB2312 (common for Chinese subtitles on Assrt/Shooter)
-      return new TextDecoder('gb18030').decode(buffer);
-    } catch {
-      return buffer.toString('utf8');
+function assToCleanVtt(rawAss: string): string {
+  let inEvents = false, si = 1, ei = 2, ti = 9;
+  const cues: VttCue[] = [];
+  for (const raw of rawAss.replace(/^\uFEFF/, '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (line[0] === '[') { inEvents = line.toLowerCase() === '[events]'; continue; }
+    if (!inEvents) continue;
+    const low = line.toLowerCase();
+    if (low.startsWith('format:')) {
+      const cols = line.slice(7).split(',').map((c) => c.trim().toLowerCase());
+      const col = (k: string, fb: number) => { const i = cols.indexOf(k); return i >= 0 ? i : fb; };
+      si = col('start', si); ei = col('end', ei); ti = col('text', ti);
+    } else if (low.startsWith('dialogue:')) {
+      const p = line.slice(9).split(',');
+      if (p.length > Math.max(si, ei, ti)) pushCleanCue(cues, parseTsMs(p[si]), parseTsMs(p[ei]), p.slice(ti).join(','));
     }
   }
+  return finalizeCues(cues);
 }
 
-export async function convertSubtitleBufferToVtt(
-  buffer: Buffer,
-  originalName: string,
-  outputVttPath: string
-): Promise<void> {
+export function decodeSubtitleBufferToUtf8(buf: Buffer): string {
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return buf.subarray(3).toString('utf8');
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) return utf16Le.decode(buf.subarray(2));
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) return utf16Be.decode(buf.subarray(2));
+  try { return utf8Fatal.decode(buf); } catch { try { return gb18030.decode(buf); } catch { return buf.toString('utf8'); } }
+}
+
+export function convertSubtitleTextToVtt(decoded: string, extOrName: string): string {
+  const ext = extOrName.startsWith('.') ? extOrName.toLowerCase() : path.extname(extOrName).toLowerCase();
+  return ext === '.ass' || ext === '.ssa' || /^\s*\[Script Info\]/i.test(decoded.slice(0, 256)) ? assToCleanVtt(decoded) : sanitizeAndDeduplicateWebVtt(decoded);
+}
+
+export async function extractSubtitleToCleanVtt(inputPath: string, streamIndex?: number, diskCachePath?: string): Promise<string> {
+  if (streamIndex === undefined) return convertSubtitleTextToVtt(decodeSubtitleBufferToUtf8(await fs.readFile(inputPath)), inputPath);
+  if (diskCachePath) { const cached = await fs.readFile(diskCachePath, 'utf8').catch(() => null); if (cached?.startsWith('WEBVTT')) return cached; }
+  const clean = await mediaLimiter(async () => {
+    const { stdout } = await execFileAsync('ffmpeg', [...FFMPEG_SAFE, '-i', inputPath, '-map', `0:${streamIndex}`, '-f', 'webvtt', 'pipe:1'], { maxBuffer: 16 * 1024 * 1024, timeout: 25000 });
+    return sanitizeAndDeduplicateWebVtt(stdout);
+  });
+  if (diskCachePath) { await fs.mkdir(path.dirname(diskCachePath), { recursive: true }).catch(() => {}); await fs.writeFile(diskCachePath, clean, 'utf8').catch(() => {}); }
+  return clean;
+}
+
+export async function convertSubtitleBufferToVtt(buffer: Buffer, originalName: string, outputVttPath: string): Promise<void> {
   await fs.mkdir(path.dirname(outputVttPath), { recursive: true });
-  const ext = path.extname(originalName).toLowerCase();
-  const decodedText = decodeSubtitleBufferToUtf8(buffer);
-
-  if (ext === '.vtt') {
-    const clean = sanitizeAndDeduplicateWebVtt(decodedText);
-    await fs.writeFile(outputVttPath, clean, 'utf8');
-    return;
-  }
-
-  const tmpIn = `${outputVttPath}.src${ext || '.srt'}`;
-  await fs.writeFile(tmpIn, decodedText, 'utf8');
-  try {
-    const { stdout } = await execFileAsync(
-      'ffmpeg',
-      ['-hide_banner', '-loglevel', 'error', '-i', tmpIn, '-f', 'webvtt', 'pipe:1'],
-      { maxBuffer: 16 * 1024 * 1024, timeout: 15000 }
-    );
-    const clean = sanitizeAndDeduplicateWebVtt(stdout);
-    await fs.writeFile(outputVttPath, clean, 'utf8');
-  } finally {
-    await fs.unlink(tmpIn).catch(() => {});
-  }
+  const decoded = decodeSubtitleBufferToUtf8(buffer), clean = convertSubtitleTextToVtt(decoded, originalName);
+  if ((!clean || clean.trim() === 'WEBVTT') && decoded.trim().length > 0 && !decoded.includes('-->') && !decoded.includes('Dialogue:')) throw new Error('未能解析到有效的字幕时间轴');
+  await fs.writeFile(outputVttPath, clean, 'utf8');
 }

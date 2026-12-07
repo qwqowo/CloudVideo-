@@ -5,120 +5,71 @@
 @layer base {
   :root {
     color-scheme: dark;
+    --bg-void: #070709; --surface-1: #101014; --surface-2: #17171e;
+    --surface-glass: rgba(14, 14, 18, 0.84);
+    --border-hairline: rgba(255, 255, 255, 0.075); --border-hover: rgba(255, 255, 255, 0.16);
   }
-
   body {
-    background-color: #09090b;
+    background-color: var(--bg-void);
     background-image:
-      radial-gradient(ellipse 75% 42% at 50% -12%, rgba(255, 255, 255, 0.055), transparent 70%),
-      radial-gradient(ellipse 45% 30% at 85% 0%, rgba(245, 158, 11, 0.035), transparent 60%);
-    background-attachment: fixed;
-    color: #f4f4f5;
-    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC',
-      'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', system-ui, sans-serif;
+      radial-gradient(ellipse 72% 38% at 50% -10%, rgba(255, 255, 255, 0.045), transparent 68%),
+      radial-gradient(ellipse 40% 26% at 88% -2%, rgba(245, 158, 11, 0.032), transparent 62%);
+    background-repeat: no-repeat;
+    color: #f5f5f7;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
     -webkit-font-smoothing: antialiased;
+    touch-action: manipulation;
   }
-
-  .tabular-nums {
-    font-variant-numeric: tabular-nums;
+  button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, [role='button']:focus-visible {
+    outline: 2px solid rgba(255, 255, 255, 0.55);
+    outline-offset: 2px;
   }
-
-  .font-mono {
-    font-family: 'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace;
-    font-variant-numeric: tabular-nums;
-  }
+  .tabular-nums { font-variant-numeric: tabular-nums; }
+  .font-mono { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
 }
 
 @layer components {
   .cinema-glass {
-    background: rgba(20, 20, 24, 0.78);
-    backdrop-filter: blur(22px);
-    -webkit-backdrop-filter: blur(22px);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    box-shadow:
-      0 18px 48px -20px rgba(0, 0, 0, 0.85),
-      inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    background: var(--surface-glass); backdrop-filter: blur(22px); -webkit-backdrop-filter: blur(22px);
+    border: 1px solid var(--border-hairline);
+    box-shadow: 0 20px 52px -20px rgba(0, 0, 0, 0.88), inset 0 1px 0 rgba(255, 255, 255, 0.06);
   }
-
   .cinema-surface {
-    background: rgba(24, 24, 28, 0.72);
-    border: 1px solid rgba(255, 255, 255, 0.07);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+    background: var(--surface-1); border: 1px solid var(--border-hairline);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045);
   }
-
   .cinema-card {
-    background: rgba(22, 22, 26, 0.85);
-    border: 1px solid rgba(255, 255, 255, 0.07);
-    transition:
-      transform 0.28s cubic-bezier(0.22, 1, 0.36, 1),
-      border-color 0.24s ease,
-      box-shadow 0.28s ease;
+    background: var(--surface-1); border: 1px solid var(--border-hairline);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+    transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.2s, background-color 0.2s, box-shadow 0.24s;
   }
-
   .cinema-card:hover {
-    border-color: rgba(255, 255, 255, 0.16);
-    transform: translateY(-2px);
-    box-shadow: 0 24px 54px -22px rgba(0, 0, 0, 0.92);
+    background: var(--surface-2); border-color: var(--border-hover); transform: translateY(-2px);
+    box-shadow: 0 22px 48px -22px rgba(0, 0, 0, 0.92), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   }
-
-  .btn-ivory {
-    @apply inline-flex items-center justify-center gap-2 rounded-full bg-white text-zinc-950 font-medium hover:bg-zinc-200 active:scale-[0.98] disabled:opacity-40 disabled:pointer-events-none transition;
-  }
-
-  .btn-ghost {
-    @apply inline-flex items-center justify-center gap-2 rounded-full bg-white/[0.07] text-zinc-100 border border-white/[0.09] hover:bg-white/[0.13] hover:border-white/[0.16] active:scale-[0.98] disabled:opacity-40 disabled:pointer-events-none transition;
-  }
-
-  .cinema-input {
-    @apply bg-[#0e0e11] border border-white/[0.09] rounded-xl text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-white/30 focus:ring-2 focus:ring-white/[0.07] transition;
-  }
+  .btn-ivory { @apply inline-flex items-center justify-center gap-2 rounded-full bg-[#F5F5F7] text-zinc-950 font-medium hover:bg-white active:scale-[0.98] disabled:opacity-40 disabled:pointer-events-none transition; }
+  .btn-ghost { @apply inline-flex items-center justify-center gap-2 rounded-full bg-white/[0.06] text-zinc-100 border border-white/[0.085] hover:bg-white/[0.12] hover:border-white/[0.16] active:scale-[0.98] disabled:opacity-40 disabled:pointer-events-none transition; }
+  .cinema-input { @apply bg-[#0B0B0F] border border-white/[0.09] rounded-xl text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-white/30 focus:ring-2 focus:ring-white/[0.07] transition; }
+  .cv-auto { content-visibility: auto; contain-intrinsic-size: 0 84px; }
 }
 
-/* Smooth thin scrollbars */
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.12); border-radius: 9999px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.24); }
 
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.12);
-  border-radius: 9999px;
-}
-
-::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.24);
-}
-
-/* Cinema-grade native WebVTT cue fallback (for native video fullscreen / iOS Safari) */
 video::cue {
-  background-color: transparent;
-  background: transparent;
-  color: #ffffff;
-  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC',
-    'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
-  font-weight: 600;
-  line-height: 1.45;
-  text-shadow:
-    0 2px 4px rgba(0, 0, 0, 0.96),
-    0 0 8px rgba(0, 0, 0, 0.9),
-    1px 1px 0 rgba(0, 0, 0, 0.92),
-    -1px -1px 0 rgba(0, 0, 0, 0.92),
-    1px -1px 0 rgba(0, 0, 0, 0.92),
-    -1px 1px 0 rgba(0, 0, 0, 0.92);
+  background: transparent; color: #fff; font-weight: 600; line-height: 1.45;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', sans-serif;
+  text-shadow: 0 2px 4px rgba(0, 0, 0, 0.96), 0 0 8px rgba(0, 0, 0, 0.9), 1px 1px 0 rgba(0, 0, 0, 0.92), -1px -1px 0 rgba(0, 0, 0, 0.92);
+}
+.cinema-sub-stroke {
+  text-shadow: 0 2px 6px rgba(0, 0, 0, 0.95), 0 0 12px rgba(0, 0, 0, 0.85), 1.5px 1.5px 0 rgba(0, 0, 0, 0.95), -1.5px -1.5px 0 rgba(0, 0, 0, 0.95);
 }
 
-.cinema-sub-stroke {
-  text-shadow:
-    0 2px 6px rgba(0, 0, 0, 0.95),
-    0 0 12px rgba(0, 0, 0, 0.85),
-    1.5px 1.5px 0 rgba(0, 0, 0, 0.95),
-    -1.5px -1.5px 0 rgba(0, 0, 0, 0.95),
-    1.5px -1.5px 0 rgba(0, 0, 0, 0.95),
-    -1.5px 1.5px 0 rgba(0, 0, 0, 0.95),
-    0 1.5px 0 rgba(0, 0, 0, 0.95),
-    0 -1.5px 0 rgba(0, 0, 0, 0.95);
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important; animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important; scroll-behavior: auto !important;
+  }
 }

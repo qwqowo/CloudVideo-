@@ -5,10 +5,15 @@ export default {
   theme: {
     extend: {
       colors: {
-        surface: {
-          900: '#0b0f19',
-          800: '#111827',
-          700: '#1b2436',
+        obsidian: {
+          void: '#070709',
+          surface: '#101014',
+          raised: '#17171E',
+        },
+        ink: {
+          primary: '#F5F5F7',
+          secondary: '#A1A1AA',
+          muted: '#8E8E98',
         },
       },
     },
