@@ -1,19 +1,43 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Activity, ArrowLeft, Check, Copy, ExternalLink, Film, Keyboard, Loader2, Maximize2,
-  Minimize2, Pause, PictureInPicture2, Play, RotateCcw, RotateCw, Search, SkipForward,
-  SlidersHorizontal, Volume1, Volume2, VolumeX, X,
+  Activity, ArrowLeft, Camera, Check, ChevronDown, Copy, ExternalLink, FastForward, Film,
+  Keyboard, Loader2, Maximize2, Minimize2, Pause, PictureInPicture2, Play, RectangleHorizontal,
+  Repeat, RotateCcw, RotateCw, Search, SkipForward, SlidersHorizontal, Sparkles, SunMedium,
+  Volume1, Volume2, VolumeX, X,
 } from 'lucide-react';
 import type { DownloadLiveStatus, ProbeResponse } from '../types';
 import { copyToClipboard, formatDuration, formatSpeed } from '../lib/api';
 
 export const PLAYBACK_SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
+export const SKIP_INTRO_PRESETS = [60, 85, 90, 120] as const;
 
-export const ExternalLinksRow: React.FC<{ urls: ProbeResponse['urls']; compact?: boolean; onNotify: (msg: string, isErr?: boolean) => void }> = ({ urls, compact, onNotify }) => {
+export interface PictureLabPrefs {
+  brightness: number;
+  contrast: number;
+  saturation: number;
+}
+
+export const DEFAULT_PICTURE_LAB: PictureLabPrefs = {
+  brightness: 100,
+  contrast: 100,
+  saturation: 100,
+};
+
+export function buildVideoFilterCss(p: PictureLabPrefs): string | undefined {
+  if (p.brightness === 100 && p.contrast === 100 && p.saturation === 100) return undefined;
+  return `brightness(${p.brightness}%) contrast(${p.contrast}%) saturate(${p.saturation}%)`;
+}
+
+export const ExternalLinksRow: React.FC<{
+  urls: ProbeResponse['urls']; compact?: boolean; onNotify: (msg: string, isErr?: boolean) => void;
+}> = ({ urls, compact, onNotify }) => {
   const [copied, setCopied] = useState(false);
   const copyTimer = useRef(0);
   useEffect(() => () => { if (copyTimer.current) window.clearTimeout(copyTimer.current); }, []);
-  const players = [['PotPlayer', urls.potplayer], ['IINA', urls.iina], ['MPV', urls.mpv], ['Infuse', urls.infuse], ['VLC', urls.vlc], ['nPlayer', urls.nplayer]] as const;
+  const players = [
+    ['PotPlayer', urls.potplayer], ['IINA', urls.iina], ['MPV', urls.mpv],
+    ['Infuse', urls.infuse], ['VLC', urls.vlc], ['nPlayer', urls.nplayer],
+  ] as const;
   const copy = async () => {
     if (await copyToClipboard(urls.direct)) {
       setCopied(true);
@@ -40,35 +64,74 @@ export const ExternalLinksRow: React.FC<{ urls: ProbeResponse['urls']; compact?:
   );
 };
 
-type HudPopover = 'none' | 'speed' | 'audio' | 'external' | 'shortcuts';
+type HudPopover = 'none' | 'speed' | 'audio' | 'external' | 'shortcuts' | 'picture' | 'skip';
+export type AspectMode = 'contain' | 'cover' | 'fill';
+
 export interface PlayerHudActions {
-  back: () => void; togglePlay: () => void; seekBy: (d: number) => void; seekTo: (s: number) => void;
-  switchMode: (m: 'direct' | 'remux', atSec: number) => void; selectAudio: (i: number, atSec: number) => void;
-  selectRate: (r: number) => void; toggleSubStudio: () => void; openOnlineSub: () => void;
-  toggleFullscreen: () => void; toggleEpisodes: () => void; selectEpisode: (i: number) => void;
-  markWatchedNext: () => void; keepChrome: (hold: boolean) => void;
-  persistVol: (v: number, m: boolean) => void; setPlaying: (p: boolean) => void; notify: (m: string, err?: boolean) => void;
+  back: () => void;
+  togglePlay: () => void;
+  seekBy: (d: number) => void;
+  seekTo: (s: number) => void;
+  switchMode: (m: 'direct' | 'remux', atSec: number) => void;
+  selectAudio: (i: number, atSec: number) => void;
+  selectRate: (r: number) => void;
+  cycleAspect: () => void;
+  setSkipIntroSec: (sec: number) => void;
+  updatePictureLab: (patch: Partial<PictureLabPrefs>) => void;
+  resetPictureLab: () => void;
+  toggleSubStudio: () => void;
+  openOnlineSub: () => void;
+  toggleFullscreen: () => void;
+  toggleEpisodes: () => void;
+  selectEpisode: (i: number) => void;
+  markWatchedNext: () => void;
+  keepChrome: (hold: boolean) => void;
+  persistVol: (v: number, m: boolean) => void;
+  setPlaying: (p: boolean) => void;
+  notify: (m: string, err?: boolean) => void;
 }
+
 export interface PlayerHudProps {
-  videoRef: React.RefObject<HTMLVideoElement | null>; streamSrc: string; probeData: ProbeResponse; displayTitle: string;
-  mode: 'direct' | 'remux'; remuxOffset: number; audioTrack: number; playbackRate: number; liveDownload: DownloadLiveStatus | null;
-  hasSubtitle: boolean; subStudioOpen: boolean; stageFullscreen: boolean; controlsVisible: boolean; gestureHud: string;
-  longPress2x: boolean; episodesCount: number; episodeDrawerOpen: boolean;
-  nextEpisode: { index: number; label: string; existsOnDisk: boolean } | null; actions: PlayerHudActions;
+  videoRef: React.RefObject<HTMLVideoElement | null>;
+  streamSrc: string;
+  probeData: ProbeResponse;
+  displayTitle: string;
+  mode: 'direct' | 'remux';
+  remuxOffset: number;
+  audioTrack: number;
+  playbackRate: number;
+  aspectMode: AspectMode;
+  skipIntroSec: number;
+  pictureLab: PictureLabPrefs;
+  liveDownload: DownloadLiveStatus | null;
+  hasSubtitle: boolean;
+  subStudioOpen: boolean;
+  stageFullscreen: boolean;
+  controlsVisible: boolean;
+  gestureHud: string;
+  longPress2x: boolean;
+  episodesCount: number;
+  episodeDrawerOpen: boolean;
+  nextEpisode: { index: number; label: string; existsOnDisk: boolean } | null;
+  actions: PlayerHudActions;
 }
 
 const stop = (e: React.SyntheticEvent) => e.stopPropagation();
 const iconBtn = 'min-w-[34px] min-h-[34px] rounded-full flex items-center justify-center hover:bg-white/15 transition';
 
 export const PlayerHud: React.FC<PlayerHudProps> = ({
-  videoRef, streamSrc, probeData, displayTitle, mode, remuxOffset, audioTrack, playbackRate,
-  liveDownload, hasSubtitle, subStudioOpen, stageFullscreen, controlsVisible, gestureHud,
-  longPress2x, episodesCount, episodeDrawerOpen, nextEpisode, actions,
+  videoRef, streamSrc, probeData, displayTitle, mode, remuxOffset, audioTrack, playbackRate, aspectMode,
+  skipIntroSec, pictureLab, liveDownload, hasSubtitle, subStudioOpen, stageFullscreen, controlsVisible,
+  gestureHud, longPress2x, episodesCount, episodeDrawerOpen, nextEpisode, actions,
 }) => {
   const scrubRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<number | null>(null);
   const actRef = useRef(actions);
   actRef.current = actions;
+  const abLoopRef = useRef<{ a: number | null; b: number | null }>({ a: null, b: null });
+  const lastLoopJumpRef = useRef(0);
+  const timeSecRef = useRef(remuxOffset);
+
   const [timeSec, setTimeSec] = useState(remuxOffset);
   const [durationSec, setDurationSec] = useState(probeData.probe.durationSec || 0);
   const [bufferedSec, setBufferedSec] = useState(0);
@@ -81,18 +144,43 @@ export const PlayerHud: React.FC<PlayerHudProps> = ({
   const [popover, setPopover] = useState<HudPopover>('none');
   const [nextDismissed, setNextDismissed] = useState(false);
   const [countdown, setCountdown] = useState<number | null>(null);
+  const [abLoop, setAbLoop] = useState<{ a: number | null; b: number | null }>({ a: null, b: null });
+  const [capturing, setCapturing] = useState(false);
 
-  useEffect(() => { dragRef.current = null; setEnded(false); setNextDismissed(false); setCountdown(null); setDragSec(null); setPopover('none'); setDurationSec(probeData.probe.durationSec || 0); }, [probeData.relativePath, probeData.probe.durationSec]);
+  abLoopRef.current = abLoop;
+  timeSecRef.current = timeSec;
+
+  useEffect(() => {
+    dragRef.current = null;
+    setEnded(false);
+    setNextDismissed(false);
+    setCountdown(null);
+    setDragSec(null);
+    setPopover('none');
+    setAbLoop({ a: null, b: null });
+    setDurationSec(probeData.probe.durationSec || 0);
+  }, [probeData.relativePath, probeData.probe.durationSec]);
+
+  useEffect(() => {
+    if (subStudioOpen) setPopover('none');
+  }, [subStudioOpen]);
+
   useEffect(() => { actRef.current.keepChrome(popover !== 'none' || dragSec !== null); }, [popover, dragSec]);
+
   useEffect(() => {
     if (dragSec === null) return;
-    const onUp = () => { const t = dragRef.current; if (t !== null) { dragRef.current = null; setDragSec(null); actRef.current.seekTo(t); } };
+    const onUp = () => {
+      const t = dragRef.current;
+      if (t !== null) { dragRef.current = null; setDragSec(null); actRef.current.seekTo(t); }
+    };
     window.addEventListener('pointerup', onUp);
     return () => window.removeEventListener('pointerup', onUp);
   }, [dragSec]);
+
   useEffect(() => {
     if (!ended || nextDismissed || !nextEpisode?.existsOnDisk) { setCountdown(null); return; }
-    let left = 8; setCountdown(left);
+    let left = 8;
+    setCountdown(left);
     const id = window.setInterval(() => {
       left -= 1;
       if (left <= 0) { window.clearInterval(id); setCountdown(null); actRef.current.selectEpisode(nextEpisode.index); }
@@ -100,19 +188,120 @@ export const PlayerHud: React.FC<PlayerHudProps> = ({
     }, 1000);
     return () => window.clearInterval(id);
   }, [ended, nextDismissed, nextEpisode?.index, nextEpisode?.existsOnDisk]);
+
+  const toggleAbLoop = useCallback(() => {
+    const v = videoRef.current;
+    const now = v && Number.isFinite(v.currentTime)
+      ? (mode === 'remux' ? remuxOffset + v.currentTime : v.currentTime)
+      : timeSecRef.current;
+    const cur = abLoopRef.current;
+    if (cur.a === null) {
+      setAbLoop({ a: now, b: null });
+      actRef.current.notify(`已设 A 点 (${formatDuration(now)})，再按设定终点 B`);
+    } else if (cur.b === null) {
+      if (Math.abs(now - cur.a) < 0.8) {
+        actRef.current.notify('请播放或拖动至少 1 秒后再设定终点 B', true);
+        return;
+      }
+      const start = Math.min(cur.a, now);
+      const end = Math.max(cur.a, now);
+      setAbLoop({ a: start, b: end });
+      actRef.current.notify(`A-B 片段循环已开启：${formatDuration(start)} – ${formatDuration(end)}`);
+    } else {
+      setAbLoop({ a: null, b: null });
+      actRef.current.notify('已关闭 A-B 循环复读');
+    }
+  }, [videoRef, mode, remuxOffset]);
+
+  const captureSnapshot = useCallback(() => {
+    const v = videoRef.current;
+    if (!v || v.readyState < 2 || v.videoWidth <= 0 || v.videoHeight <= 0) {
+      actRef.current.notify('视频画面尚未就绪，请稍后再截图', true);
+      return;
+    }
+    setCapturing(true);
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = v.videoWidth;
+      canvas.height = v.videoHeight;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('浏览器不支持 Canvas 2D');
+      const cssFilter = buildVideoFilterCss(pictureLab);
+      if (cssFilter && 'filter' in ctx) ctx.filter = cssFilter;
+      ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+
+      const snapSec = mode === 'remux' ? remuxOffset + (v.currentTime || 0) : (v.currentTime || 0);
+      const stamp = formatDuration(snapSec).replace(/:/g, '-');
+      const safeTitle = displayTitle.replace(/[\\/:*?"<>|]/g, '_').slice(0, 48) || 'cloudvideo';
+
+      canvas.toBlob((blob) => {
+        setCapturing(false);
+        if (!blob) {
+          actRef.current.notify('无法导出截图（片源可能受跨域安全策略限制）', true);
+          return;
+        }
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${safeTitle}_${stamp}.png`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+        actRef.current.notify(`已保存高清截图 (${v.videoWidth}×${v.videoHeight} · ${formatDuration(snapSec)})`);
+      }, 'image/png');
+    } catch {
+      setCapturing(false);
+      actRef.current.notify('当前片源受浏览器跨域策略限制，无法直接导出 PNG 截图', true);
+    }
+  }, [videoRef, pictureLab, mode, remuxOffset, displayTitle]);
+
   useEffect(() => {
-    const onEsc = (e: KeyboardEvent) => { if (e.key === 'Escape' && popover !== 'none') { e.stopPropagation(); setPopover('none'); } };
-    window.addEventListener('keydown', onEsc);
-    return () => window.removeEventListener('keydown', onEsc);
-  }, [popover]);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && popover !== 'none') {
+        e.stopPropagation();
+        setPopover('none');
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey || document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      const t = e.target as HTMLElement | null;
+      if (t && (/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.isContentEditable)) return;
+      const k = e.key.toLowerCase();
+      if (k === 'b') { e.preventDefault(); toggleAbLoop(); }
+      else if (k === 'p') { e.preventDefault(); setPopover((c) => (c === 'picture' ? 'none' : 'picture')); }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [popover, toggleAbLoop]);
 
   // Direct DOM subscription to <video> -> ZERO parent PlayerPage re-renders!
   useEffect(() => {
     const v = videoRef.current;
     if (!v) return;
-    const syncTime = () => setTimeSec(mode === 'remux' ? remuxOffset + (v.currentTime || 0) : v.currentTime || 0);
+    const syncTime = () => {
+      const cur = mode === 'remux' ? remuxOffset + (v.currentTime || 0) : v.currentTime || 0;
+      setTimeSec(cur);
+      const loop = abLoopRef.current;
+      if (loop.a !== null && loop.b !== null && cur >= loop.b) {
+        const cooldown = mode === 'remux' ? 1500 : 350;
+        if (Date.now() - lastLoopJumpRef.current > cooldown) {
+          lastLoopJumpRef.current = Date.now();
+          if (mode === 'direct') {
+            v.currentTime = loop.a;
+            if (v.paused && !v.ended) void v.play();
+          } else {
+            actRef.current.seekTo(loop.a);
+          }
+        }
+      }
+    };
     const syncDur = () => { if (Number.isFinite(v.duration) && v.duration > 0) setDurationSec(v.duration); };
-    const syncBuf = () => { if (v.buffered.length) { const e = v.buffered.end(v.buffered.length - 1); setBufferedSec(mode === 'remux' ? remuxOffset + e : e); } };
+    const syncBuf = () => {
+      if (v.buffered.length) {
+        const e = v.buffered.end(v.buffered.length - 1);
+        setBufferedSec(mode === 'remux' ? remuxOffset + e : e);
+      }
+    };
     const syncVol = () => { setVol({ v: v.volume, m: v.muted }); actRef.current.persistVol(v.volume, v.muted); };
     const onPlay = () => { setIsPlaying(true); setIsBuffering(false); setEnded(false); actRef.current.setPlaying(true); };
     const onPause = () => { setIsPlaying(false); syncTime(); actRef.current.setPlaying(false); };
@@ -132,6 +321,10 @@ export const PlayerHud: React.FC<PlayerHudProps> = ({
   const displaySec = dragSec ?? timeSec;
   const playedPct = totalDur > 0 ? Math.min(100, Math.max(0, (displaySec / totalDur) * 100)) : 0;
   const bufferedPct = totalDur > 0 ? Math.min(100, Math.max(0, (bufferedSec / totalDur) * 100)) : 0;
+  const abStartPct = abLoop.a !== null && totalDur > 0 ? Math.min(100, Math.max(0, (abLoop.a / totalDur) * 100)) : null;
+  const abEndPct = abLoop.b !== null && totalDur > 0 ? Math.min(100, Math.max(0, (abLoop.b / totalDur) * 100)) : null;
+  const isPictureCustom = pictureLab.brightness !== 100 || pictureLab.contrast !== 100 || pictureLab.saturation !== 100;
+
   const showChrome = controlsVisible || !isPlaying || subStudioOpen || popover !== 'none' || dragSec !== null;
   const showNext = !nextDismissed && Boolean(nextEpisode?.existsOnDisk) && totalDur > 30 && (ended || totalDur - timeSec <= 20);
   const isLiveDl = Boolean(liveDownload && liveDownload.fileProgress < 0.999);
@@ -142,6 +335,7 @@ export const PlayerHud: React.FC<PlayerHudProps> = ({
 
   return (
     <>
+      {/* Top HUD */}
       <div onClick={stop} onDoubleClick={stop} onTouchStart={stop} onTouchMove={stop} onTouchEnd={stop}
         className={`absolute inset-x-0 top-0 z-30 bg-gradient-to-b from-black/85 via-black/45 to-transparent px-3.5 sm:px-5 pt-3 pb-10 flex items-center justify-between gap-2 transition-opacity duration-200 ${showChrome ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}>
         <div className="flex items-center gap-2.5 min-w-0">
@@ -181,7 +375,14 @@ export const PlayerHud: React.FC<PlayerHudProps> = ({
         <div onClick={stop} onTouchStart={stop} className="absolute top-14 right-3.5 z-40 w-72 cinema-glass rounded-2xl p-4 text-xs text-zinc-200 space-y-2.5 shadow-2xl">
           <div className="flex items-center justify-between text-white font-medium"><span>快捷键 & 触屏手势</span><button type="button" aria-label="关闭" onClick={() => setPopover('none')} className="p-1 text-zinc-400 hover:text-white"><X className="w-3.5 h-3.5" /></button></div>
           <div className="grid grid-cols-2 gap-1.5 text-[11px]">
-            {[['Space', '播放/暂停'], ['←/→', '快退/进 10s'], ['↑/↓', '音量调节'], ['[/]', '倍速调节'], ['F', '影院全屏'], ['M', '静音切换'], ['C', '字幕样式'], ['N', '下一集']].map(([k, d]) => (
+            {[
+              ['Space', '播放/暂停'], ['←/→', '快退/进 10s'],
+              ['S', `跳过片头 +${skipIntroSec}s`], ['B', 'A-B 片段循环'],
+              ['P', '实时画质调校'], ['A', '画面比例切换'],
+              ['↑/↓', '音量调节'], ['[/]', '倍速调节'],
+              ['F', '影院全屏'], ['M', '静音切换'],
+              ['C', '字幕样式'], ['N', '下一集'],
+            ].map(([k, d]) => (
               <div key={k} className="flex items-center gap-1.5"><kbd className="px-1.5 py-0.5 rounded bg-white/10 text-white font-mono text-[10px]">{k}</kbd><span className="text-zinc-400">{d}</span></div>
             ))}
           </div>
@@ -198,6 +399,7 @@ export const PlayerHud: React.FC<PlayerHudProps> = ({
         </button>
       )}
 
+      {/* Next Episode Floating Card */}
       {showNext && nextEpisode && (
         <div onClick={stop} onTouchStart={stop} className="absolute bottom-24 right-4 z-30 cinema-glass rounded-2xl p-4 w-72 max-w-[calc(100%-32px)] space-y-3 shadow-2xl border border-white/15 overflow-hidden">
           <div className="flex items-start justify-between gap-2">
@@ -215,8 +417,121 @@ export const PlayerHud: React.FC<PlayerHudProps> = ({
         </div>
       )}
 
+      {/* Bottom HUD */}
       <div onClick={stop} onDoubleClick={stop} onTouchStart={stop} onTouchMove={stop} onTouchEnd={stop}
         className={`absolute inset-x-0 bottom-0 z-30 bg-gradient-to-t from-black/92 via-black/60 to-transparent pt-10 pb-3 px-3.5 sm:px-5 transition-opacity duration-200 ${showChrome ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}>
+
+        {/* Skip-Intro Duration Popover */}
+        {popover === 'skip' && (
+          <div className="absolute bottom-16 left-4 sm:left-24 z-40 cinema-glass rounded-2xl p-3.5 w-64 space-y-3 shadow-2xl border border-white/15">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-white flex items-center gap-1.5">
+                <FastForward className="w-3.5 h-3.5 text-amber-300" />本剧跳过片头 (OP)
+              </div>
+              <button type="button" aria-label="关闭" onClick={() => setPopover('none')} className="p-0.5 text-zinc-400 hover:text-white"><X className="w-3.5 h-3.5" /></button>
+            </div>
+            <div className="grid grid-cols-4 gap-1.5">
+              {SKIP_INTRO_PRESETS.map((s) => (
+                <button
+                  key={s} type="button"
+                  onClick={() => actions.setSkipIntroSec(s)}
+                  className={`py-1.5 rounded-xl text-xs font-mono tabular-nums transition ${skipIntroSec === s ? 'bg-amber-400 text-zinc-950 font-semibold shadow-sm' : 'bg-white/[0.07] text-zinc-200 hover:bg-white/[0.15]'}`}
+                >
+                  {s}s
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/[0.08] text-xs">
+              <span className="text-[11px] text-zinc-400">微调 (10–300s)</span>
+              <div className="flex items-center gap-1">
+                <button type="button" onClick={() => actions.setSkipIntroSec(Math.max(10, skipIntroSec - 5))} className="px-2 py-0.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.16] text-zinc-200 font-mono">-5</button>
+                <span className="px-2 font-mono text-amber-200 tabular-nums">{skipIntroSec}s</span>
+                <button type="button" onClick={() => actions.setSkipIntroSec(Math.min(300, skipIntroSec + 5))} className="px-2 py-0.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.16] text-zinc-200 font-mono">+5</button>
+              </div>
+            </div>
+            <button type="button" onClick={() => { actions.seekBy(skipIntroSec); setPopover('none'); }} className="w-full btn-ivory py-1.5 text-xs">
+              立即快进 +{skipIntroSec}s
+            </button>
+          </div>
+        )}
+
+        {/* Picture Lab Popover */}
+        {popover === 'picture' && (
+          <div className="absolute bottom-16 right-3 sm:right-24 z-40 cinema-glass rounded-2xl p-4 w-72 max-w-[calc(100vw-28px)] space-y-3 shadow-2xl border border-white/15 text-xs">
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/[0.08]">
+              <span className="font-semibold text-white flex items-center gap-1.5">
+                <SunMedium className="w-3.5 h-3.5 text-amber-300" />实时画质调校 (Picture Lab)
+              </span>
+              <div className="flex items-center gap-1.5">
+                {isPictureCustom && (
+                  <button type="button" onClick={actions.resetPictureLab} className="text-[11px] text-zinc-400 hover:text-white inline-flex items-center gap-1">
+                    <RotateCcw className="w-3 h-3" />还原
+                  </button>
+                )}
+                <button type="button" aria-label="关闭画质面板" onClick={() => setPopover('none')} className="p-0.5 text-zinc-400 hover:text-white"><X className="w-3.5 h-3.5" /></button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-1.5">
+              <button
+                type="button"
+                onClick={() => actions.updatePictureLab({ brightness: 118, contrast: 108, saturation: 108 })}
+                className="py-1.5 px-2 rounded-xl bg-amber-400/15 hover:bg-amber-400/25 border border-amber-400/30 text-amber-200 text-[11px] font-medium transition"
+              >
+                暗部提亮
+              </button>
+              <button
+                type="button"
+                onClick={() => actions.updatePictureLab({ brightness: 106, contrast: 120, saturation: 124 })}
+                className="py-1.5 px-2 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/30 text-sky-200 text-[11px] font-medium inline-flex items-center justify-center gap-1 transition"
+              >
+                <Sparkles className="w-3 h-3" />HDR 增强
+              </button>
+              <button
+                type="button"
+                onClick={actions.resetPictureLab}
+                className="py-1.5 px-2 rounded-xl bg-white/[0.07] hover:bg-white/[0.15] border border-white/10 text-zinc-200 text-[11px] transition"
+              >
+                还原默认
+              </button>
+            </div>
+
+            <div className="space-y-2.5">
+              {([
+                ['亮度 Brightness', 'brightness', 70, 140],
+                ['对比度 Contrast', 'contrast', 80, 140],
+                ['饱和度 Saturation', 'saturation', 80, 150],
+              ] as const).map(([label, key, min, max]) => (
+                <div key={key} className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px] tabular-nums">
+                    <span className="text-zinc-300">{label}</span>
+                    <span className={`font-mono ${pictureLab[key] !== 100 ? 'text-amber-300 font-semibold' : 'text-zinc-400'}`}>{pictureLab[key]}%</span>
+                  </div>
+                  <input
+                    type="range" aria-label={label} min={min} max={max} step={2} value={pictureLab[key]}
+                    onChange={(e) => actions.updatePictureLab({ [key]: Number(e.target.value) })}
+                    className="w-full accent-amber-400 cursor-pointer"
+                  />
+                </div>
+              ))}
+            </div>
+
+            {/* Mobile Pro Tools Bridge (< md) */}
+            <div className="md:hidden pt-2.5 border-t border-white/[0.08] grid grid-cols-3 gap-1.5">
+              <button type="button" onClick={() => { actions.seekBy(skipIntroSec); setPopover('none'); }} className="py-1.5 px-2 rounded-xl bg-white/[0.07] text-amber-200 text-[11px] inline-flex items-center justify-center gap-1">
+                <FastForward className="w-3 h-3" />+{skipIntroSec}s
+              </button>
+              <button type="button" onClick={() => { toggleAbLoop(); setPopover('none'); }} className={`py-1.5 px-2 rounded-xl text-[11px] inline-flex items-center justify-center gap-1 ${abLoop.a !== null ? 'bg-amber-400/20 text-amber-200' : 'bg-white/[0.07] text-zinc-200'}`}>
+                <Repeat className="w-3 h-3" />A-B
+              </button>
+              <button type="button" onClick={() => { captureSnapshot(); setPopover('none'); }} className="py-1.5 px-2 rounded-xl bg-white/[0.07] text-zinc-200 text-[11px] inline-flex items-center justify-center gap-1">
+                <Camera className="w-3 h-3" />截图
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Speed / Audio / External Popovers */}
         {(popover === 'speed' || popover === 'audio' || popover === 'external') && (
           <div className={`absolute bottom-16 z-40 cinema-glass rounded-2xl shadow-2xl ${popover === 'speed' ? 'right-28 p-1.5 flex flex-col gap-0.5 w-24' : popover === 'audio' ? 'right-20 p-2 w-64 max-w-[calc(100vw-32px)] space-y-1' : 'right-12 p-3 w-64 space-y-2'}`}>
             {popover === 'speed' && PLAYBACK_SPEEDS.map((sp) => (
@@ -238,6 +553,22 @@ export const PlayerHud: React.FC<PlayerHudProps> = ({
           </div>
         )}
 
+        {/* Active A-B Loop Banner */}
+        {abLoop.a !== null && (
+          <div className="mb-1.5 flex items-center gap-2">
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-black/75 border border-amber-400/40 backdrop-blur-md text-[11px] text-amber-200 tabular-nums shadow-lg">
+              <Repeat className="w-3 h-3 text-amber-300 animate-pulse" />
+              <span>
+                {abLoop.b !== null
+                  ? `A-B 循环中：${formatDuration(abLoop.a)} – ${formatDuration(abLoop.b)}`
+                  : `起点 A：${formatDuration(abLoop.a)} · 再次点击设终点 B`}
+              </span>
+              <button type="button" aria-label="清除 A-B 循环" onClick={() => setAbLoop({ a: null, b: null })} className="p-0.5 rounded-full hover:bg-white/15 text-amber-100"><X className="w-3 h-3" /></button>
+            </div>
+          </div>
+        )}
+
+        {/* Scrubber with Glowing A-B Loop Range Markers */}
         <div ref={scrubRef} className="relative h-5 flex items-center cursor-pointer group/scrub mb-1.5"
           onMouseMove={(e) => { if (totalDur <= 0 || !scrubRef.current) return; const r = scrubRef.current.getBoundingClientRect(); const pct = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)); setHoverSeek({ pct: pct * 100, sec: pct * totalDur }); }}
           onMouseLeave={() => setHoverSeek(null)}>
@@ -250,19 +581,59 @@ export const PlayerHud: React.FC<PlayerHudProps> = ({
           <div className="w-full h-1 group-hover/scrub:h-1.5 rounded-full bg-white/20 overflow-hidden transition-[height] relative">
             <div className="absolute inset-y-0 left-0 bg-white/30 rounded-full" style={{ width: `${bufferedPct}%` }} />
             <div className="absolute inset-y-0 left-0 bg-white rounded-full" style={{ width: `${playedPct}%` }} />
+            {abStartPct !== null && abEndPct !== null && (
+              <div
+                className="absolute inset-y-0 bg-gradient-to-r from-amber-400 to-sky-400 shadow-[0_0_12px_rgba(251,191,36,0.85)] rounded-full z-10"
+                style={{ left: `${abStartPct}%`, width: `${Math.max(0.6, abEndPct - abStartPct)}%` }}
+              />
+            )}
           </div>
-          <div className="pointer-events-none absolute w-3.5 h-3.5 rounded-full bg-white shadow-[0_0_10px_rgba(255,255,255,0.6)] -translate-x-1/2 opacity-0 group-hover/scrub:opacity-100 transition-opacity" style={{ left: `${playedPct}%` }} />
+          {abStartPct !== null && (
+            <div className="pointer-events-none absolute top-1/2 -translate-y-1/2 -translate-x-1/2 z-20 flex flex-col items-center" style={{ left: `${abStartPct}%` }}>
+              <span className="w-1.5 h-3.5 rounded-full bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.95)]" />
+            </div>
+          )}
+          {abEndPct !== null && (
+            <div className="pointer-events-none absolute top-1/2 -translate-y-1/2 -translate-x-1/2 z-20 flex flex-col items-center" style={{ left: `${abEndPct}%` }}>
+              <span className="w-1.5 h-3.5 rounded-full bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.95)]" />
+            </div>
+          )}
+          <div className="pointer-events-none absolute w-3.5 h-3.5 rounded-full bg-white shadow-[0_0_10px_rgba(255,255,255,0.6)] -translate-x-1/2 opacity-0 group-hover/scrub:opacity-100 transition-opacity z-20" style={{ left: `${playedPct}%` }} />
           <input type="range" aria-label="播放进度" aria-valuetext={`${formatDuration(displaySec)} / ${formatDuration(totalDur)}`}
             min={0} max={Math.max(1, Math.floor(totalDur))} step={mode === 'direct' ? 0.5 : 1} value={Math.min(Math.max(1, Math.floor(totalDur)), displaySec)}
             onChange={(e) => { const v = Number(e.target.value); if (mode === 'direct') actions.seekTo(v); else { dragRef.current = v; setDragSec(v); } }}
-            onPointerUp={commitDrag} onKeyUp={commitDrag} className="absolute inset-0 w-full h-full opacity-0 cursor-pointer" />
+            onPointerUp={commitDrag} onKeyUp={commitDrag} className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-30" />
         </div>
 
+        {/* Control Row */}
         <div className="flex items-center justify-between gap-2 text-xs text-white">
-          <div className="flex items-center gap-1 sm:gap-2 min-w-0">
+          <div className="flex items-center gap-1 sm:gap-1.5 min-w-0">
             <button type="button" onClick={actions.togglePlay} aria-label={isPlaying ? '暂停' : '播放'} className="min-w-[38px] min-h-[38px] rounded-full flex items-center justify-center hover:bg-white/15">{isPlaying ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current" />}</button>
             <button type="button" onClick={() => actions.seekBy(-10)} aria-label="快退 10 秒" className={`hidden sm:inline-flex text-zinc-200 ${iconBtn}`}><RotateCcw className="w-3.5 h-3.5" /></button>
             <button type="button" onClick={() => actions.seekBy(10)} aria-label="快进 10 秒" className={`hidden sm:inline-flex text-zinc-200 ${iconBtn}`}><RotateCw className="w-3.5 h-3.5" /></button>
+
+            {/* Configurable Per-Series Skip-Intro OP Pill */}
+            <div className="hidden md:inline-flex items-center rounded-full bg-white/10 border border-white/10 overflow-hidden">
+              <button
+                type="button"
+                onClick={() => actions.seekBy(skipIntroSec)}
+                aria-label={`跳过片头 ${skipIntroSec} 秒`}
+                title={`跳过片头 OP (+${skipIntroSec}s · 快捷键 S)`}
+                className="inline-flex items-center gap-1 min-h-[30px] pl-2.5 pr-1.5 hover:bg-white/15 text-[11px] text-amber-200 font-mono tabular-nums transition"
+              >
+                <FastForward className="w-3 h-3" />+{skipIntroSec}s
+              </button>
+              <button
+                type="button"
+                onClick={() => togglePop('skip')}
+                aria-label="自定义片头跳过时长"
+                title="自定义本剧跳过片头时长 (60/85/90/120s)"
+                className={`min-h-[30px] px-1.5 border-l border-white/10 hover:bg-white/15 transition ${popover === 'skip' ? 'bg-white text-zinc-950' : 'text-amber-200/80'}`}
+              >
+                <ChevronDown className="w-3 h-3" />
+              </button>
+            </div>
+
             <div className="flex items-center gap-1.5">
               <button type="button" aria-label={effVol === 0 ? '取消静音' : '静音'} onClick={() => { const v = videoRef.current; if (!v) return; v.muted = !v.muted; if (!v.muted && v.volume === 0) v.volume = 0.6; }} className={iconBtn}>
                 {effVol === 0 ? <VolumeX className="w-4 h-4 text-zinc-400" /> : effVol < 0.5 ? <Volume1 className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
@@ -279,12 +650,43 @@ export const PlayerHud: React.FC<PlayerHudProps> = ({
           </div>
 
           <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+            {/* A-B Loop */}
+            <button
+              type="button" onClick={toggleAbLoop}
+              aria-label="A-B 片段循环复读"
+              title="A-B 片段循环 (快捷键 B)：首次点设 A 点，二次设 B 点，三次清除"
+              className={`hidden md:inline-flex items-center gap-1 min-h-[32px] px-2.5 rounded-full text-[11px] font-mono transition ${abLoop.b !== null ? 'bg-amber-400 text-zinc-950 font-semibold shadow-sm' : abLoop.a !== null ? 'bg-amber-400/20 border border-amber-400/40 text-amber-200' : 'text-zinc-200 hover:bg-white/15'}`}
+            >
+              <Repeat className="w-3 h-3" />
+              {abLoop.b !== null ? 'A-B' : abLoop.a !== null ? 'A→?' : 'A-B'}
+            </button>
+
+            {/* HD Frame Snapshot */}
+            <button
+              type="button" disabled={capturing} onClick={captureSnapshot}
+              aria-label="高清截图" title="保存当前帧为高清 PNG 截图"
+              className={`hidden md:inline-flex text-zinc-200 ${iconBtn}`}
+            >
+              <Camera className={`w-3.5 h-3.5 ${capturing ? 'animate-pulse text-amber-300' : ''}`} />
+            </button>
+
+            {/* Picture Lab */}
+            <button
+              type="button" onClick={() => togglePop('picture')}
+              aria-label="实时画质调校" title="画质调校 Picture Lab (快捷键 P)"
+              className={`relative ${iconBtn} ${popover === 'picture' ? 'bg-white text-zinc-950' : isPictureCustom ? 'bg-amber-400/20 text-amber-200' : 'text-zinc-200'}`}
+            >
+              <SunMedium className="w-3.5 h-3.5" />
+              {isPictureCustom && popover !== 'picture' && <span className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-amber-400" />}
+            </button>
+
             <button type="button" onClick={() => togglePop('speed')} aria-label="倍速设置" className={`min-h-[34px] px-2.5 rounded-full text-[11px] font-medium tabular-nums transition ${popover === 'speed' ? 'bg-white text-zinc-950' : 'text-zinc-200 hover:bg-white/15'}`}>{playbackRate}x</button>
             {probeData.probe.audioTracks.length > 0 && <button type="button" onClick={() => togglePop('audio')} aria-label="切换音轨" className={`hidden sm:inline-flex items-center gap-1 min-h-[34px] px-2.5 rounded-full text-[11px] transition ${popover === 'audio' ? 'bg-white text-zinc-950 font-medium' : 'text-zinc-200 hover:bg-white/15'}`}><Volume2 className="w-3.5 h-3.5" />音轨</button>}
-            <button type="button" onClick={actions.openOnlineSub} aria-label="在线搜中文字幕" title="在线搜字幕" className={`text-sky-300 ${iconBtn}`}><Search className="w-3.5 h-3.5" /></button>
+            <button type="button" onClick={actions.openOnlineSub} aria-label="在线搜中文字幕" title="在线搜字幕" className={`hidden sm:inline-flex text-sky-300 ${iconBtn}`}><Search className="w-3.5 h-3.5" /></button>
             <button type="button" onClick={actions.toggleSubStudio} aria-label="字幕轨道与样式" className={`inline-flex items-center gap-1 min-h-[34px] px-2.5 rounded-full text-[11px] transition ${subStudioOpen ? 'bg-white text-zinc-950 font-medium' : 'text-zinc-100 hover:bg-white/15'}`}>
               <SlidersHorizontal className="w-3.5 h-3.5" /><span className="hidden sm:inline">字幕</span>{hasSubtitle && !subStudioOpen && <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />}
             </button>
+            <button type="button" onClick={actions.cycleAspect} aria-label="切换画面比例" title={`画面模式：${aspectMode === 'contain' ? '适应' : aspectMode === 'cover' ? '铺满去黑边' : '拉伸'} (快捷键 A)`} className={`hidden lg:inline-flex items-center gap-1 min-h-[34px] px-2 rounded-full text-[11px] transition ${aspectMode !== 'contain' ? 'bg-amber-400/20 text-amber-200' : 'text-zinc-200 hover:bg-white/15'}`}><RectangleHorizontal className="w-3.5 h-3.5" /></button>
             <button type="button" onClick={() => togglePop('external')} aria-label="外部播放器" title="本地播放器 / 复制直链" className={`hidden sm:inline-flex ${iconBtn} ${popover === 'external' ? 'bg-white text-zinc-950' : 'text-zinc-200'}`}><ExternalLink className="w-3.5 h-3.5" /></button>
             {typeof document !== 'undefined' && document.pictureInPictureEnabled && (
               <button type="button" aria-label="画中画" onClick={async () => { const v = videoRef.current; if (!v) return; try { if (document.pictureInPictureElement) await document.exitPictureInPicture(); else await v.requestPictureInPicture(); } catch { /* ignore */ } }} className={`hidden sm:inline-flex text-zinc-200 ${iconBtn}`}><PictureInPicture2 className="w-3.5 h-3.5" /></button>

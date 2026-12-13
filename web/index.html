@@ -1,16 +1,51 @@
 <!doctype html>
-<html lang="zh-CN" class="dark">
+<html lang="zh-CN" class="dark" data-theme="cinema">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="theme-color" content="#070709" />
+    <meta name="theme-color" content="#000000" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
-    <title>CloudVideo · 私人云端影院</title>
+    <title>CloudVideo · 私人影院</title>
+    <script>
+      (function () {
+        try {
+          var raw = localStorage.getItem('cloudvideo.ui.prefs.v3')
+            || localStorage.getItem('cloudvideo.ui.prefs.v2')
+            || localStorage.getItem('cloudvideo.ui.prefs.v1');
+          var map = {
+            obsidian: 'cinema',
+            bento: 'cinema',
+            aurora: 'cinema',
+            gallery: 'mubi',
+            amber: 'mubi',
+            starship: 'braun',
+            cyber: 'braun',
+            titanium: 'paper',
+          };
+          var t = 'cinema';
+          var d = 'comfortable';
+          if (raw) {
+            var p = JSON.parse(raw);
+            var candidate = map[p.theme] || p.theme || 'cinema';
+            if (candidate === 'cinema' || candidate === 'mubi' || candidate === 'braun' || candidate === 'paper') {
+              t = candidate;
+            }
+            if (p.density === 'compact') d = 'compact';
+          }
+          var el = document.documentElement;
+          el.dataset.theme = t;
+          el.dataset.density = d;
+          var isLight = t === 'paper';
+          el.style.colorScheme = isLight ? 'light' : 'dark';
+          el.classList.toggle('dark', !isLight);
+        } catch (_) {}
+      })();
+    </script>
   </head>
-  <body class="bg-[#070709] text-[#F5F5F7] antialiased selection:bg-white/20 selection:text-white">
+  <body class="antialiased">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

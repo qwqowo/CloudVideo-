@@ -49,6 +49,7 @@ export async function registerCoreRoutes(
   let activeSpeedTests = 0;
 
   app.get('/api/health', async () => ({ ok: true, uptimeSec: Math.round(process.uptime()) }));
+  app.get('/api/stats', auth, async () => ({ stats: db.getPersonalStats() }));
   app.get('/api/auth/me', async (req) => ({ authenticated: verifySessionToken(extractSessionToken(req), config.jwtSecret) }));
 
   app.post('/api/auth/login', async (req, reply) => {

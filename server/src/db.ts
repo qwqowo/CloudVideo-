@@ -3,14 +3,16 @@ import path from 'node:path';
 import { DatabaseSync, type StatementSync, type SQLInputValue } from 'node:sqlite';
 import type { AppConfig } from './config.js';
 import type {
-  AppSettings, CleanupLogRecord, CustomSubtitleRecord, MediaItemRecord, RssSeenItemRecord,
-  RssSubscriptionRecord, SpeedTestRecord, TmdbCacheRecord, TorrentPolicyRecord,
+  AppSettings, CleanupLogRecord, CustomSubtitleRecord, MediaItemRecord, MediaSubscriptionFeedItem,
+  MediaSubscriptionItemRecord, MediaSubscriptionRecord, PersonalStatsSummary, QualityProfile,
+  RssSeenItemRecord, RssSubscriptionRecord, SpeedTestRecord, TmdbCacheRecord, TorrentPolicyRecord,
   TorznabIndexerRecord, WatchHistoryRecord,
 } from './types.js';
 
 export type {
-  AppSettings, CleanupLogRecord, CustomSubtitleRecord, MediaItemRecord, RssSeenItemRecord,
-  RssSubscriptionRecord, SpeedTestRecord, TmdbCacheRecord, TorrentPolicyRecord,
+  AppSettings, CleanupLogRecord, CustomSubtitleRecord, MediaItemRecord, MediaSubscriptionFeedItem,
+  MediaSubscriptionItemRecord, MediaSubscriptionRecord, PersonalStatsSummary, QualityProfile,
+  RssSeenItemRecord, RssSubscriptionRecord, SpeedTestRecord, TmdbCacheRecord, TorrentPolicyRecord,
   TorznabIndexerRecord, WatchHistoryRecord,
 } from './types.js';
 
@@ -21,8 +23,8 @@ const SETTINGS_KEYS: Array<keyof AppSettings> = [
   'proxyPort', 'proxyUsername', 'proxyPassword', 'telegramBotToken', 'telegramChatId', 'webhookUrl',
   'prowlarrUrl', 'prowlarrApiKey', 'assrtToken', 'subdlApiKey', 'openSubtitlesApiKey', 'openSubtitlesUsername', 'openSubtitlesPassword',
 ];
-const BOOLS = new Set(['pinned', 'removed_file', 'binge_mode', 'initialized', 'completed_notified', 'is_anime', 'completed', 'enabled', 'sequential', 'matched', 'pushed']);
-const NULL_NUMS = new Set(['watched_at', 'delete_after_at', 'last_played_at', 'deleted_at', 'tmdb_id', 'last_checked_at']);
+const BOOLS = new Set(['pinned', 'removed_file', 'binge_mode', 'initialized', 'completed_notified', 'is_anime', 'completed', 'enabled', 'sequential', 'matched', 'pushed', 'prefer_chinese_sub', 'exclude_cam', 'auto_upgrade']);
+const NULL_NUMS = new Set(['watched_at', 'delete_after_at', 'last_played_at', 'deleted_at', 'tmdb_id', 'last_checked_at', 'episode']);
 const snake = (k: string) => k.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
 
 function hydrate<T>(row: Row): T {
@@ -48,8 +50,14 @@ CREATE TABLE IF NOT EXISTS rss_subscriptions (id INTEGER PRIMARY KEY AUTOINCREME
 CREATE TABLE IF NOT EXISTS rss_seen_items (subscription_id INTEGER NOT NULL, item_guid TEXT NOT NULL, title TEXT NOT NULL, download_url TEXT NOT NULL DEFAULT '', size_bytes INTEGER NOT NULL DEFAULT 0, matched INTEGER NOT NULL DEFAULT 0, pushed INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '', seen_at INTEGER NOT NULL, PRIMARY KEY (subscription_id, item_guid), FOREIGN KEY (subscription_id) REFERENCES rss_subscriptions(id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS tmdb_credits_cache (media_type TEXT NOT NULL, tmdb_id INTEGER NOT NULL, payload_json TEXT NOT NULL, fetched_at INTEGER NOT NULL, PRIMARY KEY (media_type, tmdb_id));
 CREATE TABLE IF NOT EXISTS watch_history (id INTEGER PRIMARY KEY AUTOINCREMENT, torrent_hash TEXT NOT NULL, file_index INTEGER NOT NULL, title TEXT NOT NULL, file_name TEXT NOT NULL DEFAULT '', media_category TEXT NOT NULL DEFAULT 'movie', poster_url TEXT NOT NULL DEFAULT '', backdrop_url TEXT NOT NULL DEFAULT '', year TEXT NOT NULL DEFAULT '', rating REAL NOT NULL DEFAULT 0, duration_sec REAL NOT NULL DEFAULT 0, position_sec REAL NOT NULL DEFAULT 0, progress REAL NOT NULL DEFAULT 0, completed INTEGER NOT NULL DEFAULT 0, watched_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE (torrent_hash, file_index));
+CREATE TABLE IF NOT EXISTS media_subscriptions (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL DEFAULT 'anime', title TEXT NOT NULL, original_title TEXT NOT NULL DEFAULT '', search_query TEXT NOT NULL DEFAULT '', tmdb_id INTEGER, media_type TEXT NOT NULL DEFAULT 'tv', year TEXT NOT NULL DEFAULT '', poster_url TEXT NOT NULL DEFAULT '', backdrop_url TEXT NOT NULL DEFAULT '', rating REAL NOT NULL DEFAULT 0, overview TEXT NOT NULL DEFAULT '', season INTEGER NOT NULL DEFAULT 1, start_episode INTEGER NOT NULL DEFAULT 1, last_episode INTEGER NOT NULL DEFAULT 0, fansub_group TEXT NOT NULL DEFAULT '', rss_url TEXT NOT NULL DEFAULT '', preferred_quality TEXT NOT NULL DEFAULT '1080P', quality_profile TEXT NOT NULL DEFAULT 'custom', prefer_chinese_sub INTEGER NOT NULL DEFAULT 1, exclude_cam INTEGER NOT NULL DEFAULT 1, auto_upgrade INTEGER NOT NULL DEFAULT 0, min_seeders INTEGER NOT NULL DEFAULT 1, min_size_mb INTEGER NOT NULL DEFAULT 0, max_size_mb INTEGER NOT NULL DEFAULT 0, include_regex TEXT NOT NULL DEFAULT '', exclude_regex TEXT NOT NULL DEFAULT '', interval_min INTEGER NOT NULL DEFAULT 60, binge_mode INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active', best_quality_score INTEGER NOT NULL DEFAULT 0, matched_count INTEGER NOT NULL DEFAULT 0, last_checked_at INTEGER, last_error TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS media_subscription_items (id INTEGER PRIMARY KEY AUTOINCREMENT, subscription_id INTEGER NOT NULL, item_key TEXT NOT NULL, title TEXT NOT NULL, episode INTEGER, fansub TEXT NOT NULL DEFAULT '', resolution TEXT NOT NULL DEFAULT '', quality_score INTEGER NOT NULL DEFAULT 0, size_bytes INTEGER NOT NULL DEFAULT 0, seeders INTEGER NOT NULL DEFAULT 0, pushed INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, UNIQUE (subscription_id, item_key), FOREIGN KEY (subscription_id) REFERENCES media_subscriptions(id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS user_favorites (torrent_hash TEXT PRIMARY KEY, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS media_series_prefs (torrent_hash TEXT PRIMARY KEY, skip_intro_sec INTEGER NOT NULL DEFAULT 85, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_cleanup_logs_created ON cleanup_logs(created_at DESC); CREATE INDEX IF NOT EXISTS idx_watch_history_watched ON watch_history(watched_at DESC); CREATE INDEX IF NOT EXISTS idx_custom_subtitles_file ON custom_subtitles(torrent_hash, file_index);
 CREATE INDEX IF NOT EXISTS idx_rss_seen_sub_time ON rss_seen_items(subscription_id, seen_at DESC); CREATE INDEX IF NOT EXISTS idx_speed_tests_created ON speed_tests(created_at DESC); CREATE INDEX IF NOT EXISTS idx_media_items_delete ON media_items(delete_after_at);
+CREATE INDEX IF NOT EXISTS idx_media_sub_items_sub_time ON media_subscription_items(subscription_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_media_sub_items_created ON media_subscription_items(created_at DESC);
 `;
 
 const clampSettings = (s: AppSettings): AppSettings => ({
@@ -85,6 +93,7 @@ export class AppDatabase {
     };
     this.db.exec(SCHEMA_SQL);
     try { this.db.exec('ALTER TABLE tmdb_cache ADD COLUMN is_anime INTEGER NOT NULL DEFAULT 0'); } catch { /* exists */ }
+    try { this.db.exec("ALTER TABLE media_subscriptions ADD COLUMN quality_profile TEXT NOT NULL DEFAULT 'custom'"); } catch { /* exists */ }
     for (const r of this.all<MediaItemRecord>('SELECT * FROM media_items')) this.mediaCache.set(`${r.torrentHash}:${r.fileIndex}`, r);
     for (const r of this.all<TorrentPolicyRecord>('SELECT * FROM torrent_policies')) this.policyCache.set(r.torrentHash, r);
     for (const r of this.all<TmdbCacheRecord>('SELECT * FROM tmdb_cache')) this.tmdbCache.set(r.torrentHash, r);
@@ -164,7 +173,7 @@ export class AppDatabase {
   }
   deleteTorrentRecords(hash: string): CustomSubtitleRecord[] {
     const h = hash.toLowerCase(), subs = this.listCustomSubtitles(h);
-    this.tx(() => { for (const t of ['media_items', 'torrent_policies', 'tmdb_cache', 'custom_subtitles']) this.stmt(`DELETE FROM ${t} WHERE torrent_hash=?`).run(h); });
+    this.tx(() => { for (const t of ['media_items', 'torrent_policies', 'tmdb_cache', 'custom_subtitles', 'user_favorites', 'media_series_prefs']) this.stmt(`DELETE FROM ${t} WHERE torrent_hash=?`).run(h); });
     for (const k of Array.from(this.mediaCache.keys())) if (k.startsWith(`${h}:`)) this.mediaCache.delete(k);
     this.policyCache.delete(h); this.tmdbCache.delete(h);
     return subs;
@@ -301,4 +310,151 @@ export class AppDatabase {
     }
   }
   listRssSeenItems(subId: number, limit = 60): RssSeenItemRecord[] { return this.all('SELECT * FROM rss_seen_items WHERE subscription_id=? ORDER BY seen_at DESC LIMIT ?', subId, limit); }
+
+  private normMediaSub(p: Partial<MediaSubscriptionRecord>, base?: MediaSubscriptionRecord) {
+    const kind = p.kind ?? base?.kind ?? 'anime';
+    const mediaType = p.mediaType ?? base?.mediaType ?? (kind === 'movie' ? 'movie' : 'tv');
+    const q = p.preferredQuality ?? base?.preferredQuality ?? '1080P';
+    const qp = p.qualityProfile ?? base?.qualityProfile ?? 'custom';
+    const rawTmdbId = p.tmdbId !== undefined ? p.tmdbId : (base?.tmdbId ?? null);
+    const tmdbId = rawTmdbId !== null && Number.isInteger(Number(rawTmdbId)) && Number(rawTmdbId) > 0 ? Number(rawTmdbId) : null;
+    return {
+      kind, title: (p.title ?? base?.title ?? '').trim(), originalTitle: (p.originalTitle ?? base?.originalTitle ?? '').trim(),
+      searchQuery: (p.searchQuery ?? base?.searchQuery ?? '').trim(),
+      tmdbId,
+      mediaType, year: (p.year ?? base?.year ?? '').trim(),
+      posterUrl: (p.posterUrl ?? base?.posterUrl ?? '').trim(), backdropUrl: (p.backdropUrl ?? base?.backdropUrl ?? '').trim(),
+      rating: Number.isFinite(Number(p.rating)) ? Number(p.rating) : (base?.rating ?? 0),
+      overview: (p.overview ?? base?.overview ?? '').trim(),
+      season: Math.max(0, Math.min(99, Math.round(Number(p.season ?? base?.season ?? (kind === 'movie' ? 0 : 1))))),
+      startEpisode: Math.max(1, Math.min(9999, Math.round(Number(p.startEpisode ?? base?.startEpisode ?? 1)))),
+      lastEpisode: Math.max(0, Math.round(Number(p.lastEpisode ?? base?.lastEpisode ?? 0))),
+      fansubGroup: (p.fansubGroup ?? base?.fansubGroup ?? '').trim(), rssUrl: (p.rssUrl ?? base?.rssUrl ?? '').trim(),
+      preferredQuality: (['4K', '1080P', '720P', 'ANY'].includes(q) ? q : '1080P') as MediaSubscriptionRecord['preferredQuality'],
+      qualityProfile: (['4k_collector', '1080p_sweetspot', 'fast_upgrade', 'anime_chs', 'custom'].includes(qp) ? qp : 'custom') as QualityProfile,
+      preferChineseSub: p.preferChineseSub ?? base?.preferChineseSub ?? true,
+      excludeCam: p.excludeCam ?? base?.excludeCam ?? true,
+      autoUpgrade: p.autoUpgrade ?? base?.autoUpgrade ?? false,
+      minSeeders: Math.max(0, Math.min(1000, Math.round(Number(p.minSeeders ?? base?.minSeeders ?? (kind === 'movie' ? 3 : 1))))),
+      minSizeMb: Math.max(0, Math.round(Number(p.minSizeMb ?? base?.minSizeMb ?? 0))),
+      maxSizeMb: Math.max(0, Math.round(Number(p.maxSizeMb ?? base?.maxSizeMb ?? 0))),
+      includeRegex: (p.includeRegex ?? base?.includeRegex ?? '').trim(),
+      excludeRegex: (p.excludeRegex ?? base?.excludeRegex ?? '').trim(),
+      intervalMin: Math.min(1440, Math.max(5, Math.round(Number(p.intervalMin ?? base?.intervalMin ?? 60)))),
+      bingeMode: p.bingeMode ?? base?.bingeMode ?? false,
+      status: (['active', 'paused', 'completed'].includes(String(p.status ?? base?.status ?? 'active')) ? (p.status ?? base?.status ?? 'active') : 'active') as MediaSubscriptionRecord['status'],
+      bestQualityScore: Math.max(0, Math.round(Number(p.bestQualityScore ?? base?.bestQualityScore ?? 0))),
+    };
+  }
+  listMediaSubscriptions(): MediaSubscriptionRecord[] { return this.all('SELECT * FROM media_subscriptions ORDER BY CASE status WHEN \'active\' THEN 0 WHEN \'paused\' THEN 1 ELSE 2 END, updated_at DESC'); }
+  getMediaSubscription(id: number): MediaSubscriptionRecord | null { return this.one('SELECT * FROM media_subscriptions WHERE id=?', id); }
+  createMediaSubscription(input: Partial<MediaSubscriptionRecord> & { title: string }): MediaSubscriptionRecord {
+    const now = Date.now(), r = this.normMediaSub(input);
+    const res = this.stmt(
+      `INSERT INTO media_subscriptions (kind,title,original_title,search_query,tmdb_id,media_type,year,poster_url,backdrop_url,rating,overview,season,start_episode,last_episode,fansub_group,rss_url,preferred_quality,quality_profile,prefer_chinese_sub,exclude_cam,auto_upgrade,min_seeders,min_size_mb,max_size_mb,include_regex,exclude_regex,interval_min,binge_mode,status,best_quality_score,matched_count,last_checked_at,last_error,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,'',?,?)`
+    ).run(
+      r.kind, r.title, r.originalTitle, r.searchQuery, r.tmdbId, r.mediaType, r.year, r.posterUrl, r.backdropUrl, r.rating, r.overview,
+      r.season, r.startEpisode, r.lastEpisode, r.fansubGroup, r.rssUrl, r.preferredQuality, r.qualityProfile, r.preferChineseSub ? 1 : 0, r.excludeCam ? 1 : 0,
+      r.autoUpgrade ? 1 : 0, r.minSeeders, r.minSizeMb, r.maxSizeMb, r.includeRegex, r.excludeRegex, r.intervalMin, r.bingeMode ? 1 : 0,
+      r.status, r.bestQualityScore, now, now
+    );
+    return { id: Number(res.lastInsertRowid), ...r, matchedCount: 0, lastCheckedAt: null, lastError: '', createdAt: now, updatedAt: now };
+  }
+  createMediaSubscriptionsBatch(inputs: Array<Partial<MediaSubscriptionRecord> & { title: string }>): { created: MediaSubscriptionRecord[]; skippedTitles: string[] } {
+    const existingKeys = new Set(
+      this.listMediaSubscriptions().map((s) => `${s.title.trim().toLowerCase()}|${s.kind}|${s.rssUrl.trim().toLowerCase()}`)
+    );
+    const created: MediaSubscriptionRecord[] = [], skippedTitles: string[] = [];
+    this.tx(() => {
+      for (const inp of inputs) {
+        const r = this.normMediaSub(inp);
+        const key = `${r.title.toLowerCase()}|${r.kind}|${r.rssUrl.toLowerCase()}`;
+        if (existingKeys.has(key)) { skippedTitles.push(r.title); continue; }
+        existingKeys.add(key);
+        created.push(this.createMediaSubscription(inp));
+      }
+    });
+    return { created, skippedTitles };
+  }
+  updateMediaSubscription(id: number, patch: Partial<MediaSubscriptionRecord>): MediaSubscriptionRecord | null {
+    const ex = this.getMediaSubscription(id);
+    if (!ex) return null;
+    const now = Date.now(), r = this.normMediaSub(patch, ex);
+    this.stmt(
+      `UPDATE media_subscriptions SET kind=?,title=?,original_title=?,search_query=?,tmdb_id=?,media_type=?,year=?,poster_url=?,backdrop_url=?,rating=?,overview=?,season=?,start_episode=?,last_episode=?,fansub_group=?,rss_url=?,preferred_quality=?,quality_profile=?,prefer_chinese_sub=?,exclude_cam=?,auto_upgrade=?,min_seeders=?,min_size_mb=?,max_size_mb=?,include_regex=?,exclude_regex=?,interval_min=?,binge_mode=?,status=?,best_quality_score=?,updated_at=? WHERE id=?`
+    ).run(
+      r.kind, r.title, r.originalTitle, r.searchQuery, r.tmdbId, r.mediaType, r.year, r.posterUrl, r.backdropUrl, r.rating, r.overview,
+      r.season, r.startEpisode, r.lastEpisode, r.fansubGroup, r.rssUrl, r.preferredQuality, r.qualityProfile, r.preferChineseSub ? 1 : 0, r.excludeCam ? 1 : 0,
+      r.autoUpgrade ? 1 : 0, r.minSeeders, r.minSizeMb, r.maxSizeMb, r.includeRegex, r.excludeRegex, r.intervalMin, r.bingeMode ? 1 : 0,
+      r.status, r.bestQualityScore, now, id
+    );
+    return { ...ex, ...r, updatedAt: now };
+  }
+  recordMediaSubCheck(id: number, p: { checkedAt: number; error: string; added: number; lastEpisode?: number; bestQualityScore?: number; status?: MediaSubscriptionRecord['status'] }): void {
+    const ex = this.getMediaSubscription(id);
+    if (!ex) return;
+    this.stmt('UPDATE media_subscriptions SET last_checked_at=?,last_error=?,matched_count=matched_count+?,last_episode=?,best_quality_score=?,status=?,updated_at=? WHERE id=?')
+      .run(p.checkedAt, p.error, p.added, p.lastEpisode ?? ex.lastEpisode, p.bestQualityScore ?? ex.bestQualityScore, p.status ?? ex.status, p.checkedAt, id);
+  }
+  deleteMediaSubscription(id: number): void { this.stmt('DELETE FROM media_subscriptions WHERE id=?').run(id); }
+  getMediaSubItemKeySet(subId: number): Set<string> {
+    return new Set((this.stmt('SELECT item_key FROM media_subscription_items WHERE subscription_id=? AND pushed=1').all(subId) as Array<{ item_key: string }>).map((r) => String(r.item_key)));
+  }
+  addMediaSubItemsBatch(entries: Array<Omit<MediaSubscriptionItemRecord, 'id' | 'createdAt'> & { createdAt?: number }>): void {
+    if (!entries.length) return;
+    const ins = this.stmt('INSERT INTO media_subscription_items (subscription_id,item_key,title,episode,fansub,resolution,quality_score,size_bytes,seeders,pushed,reason,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(subscription_id,item_key) DO UPDATE SET pushed=MAX(media_subscription_items.pushed,excluded.pushed),reason=excluded.reason,quality_score=MAX(media_subscription_items.quality_score,excluded.quality_score),created_at=excluded.created_at');
+    const run = () => { for (const e of entries) ins.run(e.subscriptionId, e.itemKey, e.title, e.episode, e.fansub, e.resolution, e.qualityScore, e.sizeBytes, e.seeders, e.pushed ? 1 : 0, e.reason, e.createdAt ?? Date.now()); };
+    entries.length === 1 ? run() : this.tx(run);
+    if (++this.pruneTick % 25 === 0) {
+      const id = entries[0].subscriptionId;
+      this.stmt('DELETE FROM media_subscription_items WHERE subscription_id=? AND id NOT IN (SELECT id FROM media_subscription_items WHERE subscription_id=? ORDER BY created_at DESC LIMIT 300)').run(id, id);
+    }
+  }
+  listMediaSubItems(subId: number, limit = 60): MediaSubscriptionItemRecord[] { return this.all('SELECT * FROM media_subscription_items WHERE subscription_id=? ORDER BY created_at DESC LIMIT ?', subId, limit); }
+  listMediaSubFeed(limit = 40): MediaSubscriptionFeedItem[] {
+    return this.all(
+      `SELECT i.*, s.title AS subscription_title, s.kind AS subscription_kind, s.poster_url AS poster_url
+       FROM media_subscription_items i
+       INNER JOIN media_subscriptions s ON s.id = i.subscription_id
+       ORDER BY i.created_at DESC, i.id DESC
+       LIMIT ?`,
+      Math.max(1, Math.min(100, Math.round(limit)))
+    );
+  }
+
+  listFavorites(): string[] {
+    return (this.stmt('SELECT torrent_hash FROM user_favorites ORDER BY created_at DESC').all() as Array<{ torrent_hash: string }>).map((r) => String(r.torrent_hash));
+  }
+  setFavorite(hash: string, favorite: boolean): string[] {
+    const h = hash.trim().toLowerCase();
+    if (favorite) this.stmt('INSERT INTO user_favorites (torrent_hash, created_at) VALUES (?, ?) ON CONFLICT(torrent_hash) DO NOTHING').run(h, Date.now());
+    else this.stmt('DELETE FROM user_favorites WHERE torrent_hash=?').run(h);
+    return this.listFavorites();
+  }
+  getMediaSeriesPrefs(hash: string): { skipIntroSec: number } {
+    const row = this.stmt('SELECT skip_intro_sec FROM media_series_prefs WHERE torrent_hash=?').get(hash.trim().toLowerCase()) as { skip_intro_sec?: number } | undefined;
+    return { skipIntroSec: row && Number.isFinite(Number(row.skip_intro_sec)) ? Number(row.skip_intro_sec) : 85 };
+  }
+  setMediaSeriesPrefs(hash: string, skipIntroSec: number): { skipIntroSec: number } {
+    const h = hash.trim().toLowerCase();
+    const raw = Number(skipIntroSec);
+    const clamped = Math.min(300, Math.max(10, Math.round(Number.isFinite(raw) ? raw : 85)));
+    this.stmt('INSERT INTO media_series_prefs (torrent_hash, skip_intro_sec, updated_at) VALUES (?, ?, ?) ON CONFLICT(torrent_hash) DO UPDATE SET skip_intro_sec=excluded.skip_intro_sec, updated_at=excluded.updated_at')
+      .run(h, clamped, Date.now());
+    return { skipIntroSec: clamped };
+  }
+
+  getPersonalStats(): PersonalStatsSummary {
+    const wh = this.stmt('SELECT COUNT(*) AS total, COALESCE(SUM(completed),0) AS comp, COALESCE(SUM(CASE WHEN completed=1 AND duration_sec>0 THEN duration_sec ELSE position_sec END),0) AS sec FROM watch_history').get() as { total: number; comp: number; sec: number };
+    const cl = this.stmt('SELECT COALESCE(SUM(freed_bytes),0) AS freed FROM cleanup_logs').get() as { freed: number };
+    const ms = this.stmt("SELECT COUNT(*) AS cnt FROM media_subscriptions WHERE status='active'").get() as { cnt: number };
+    const rs = this.stmt('SELECT COUNT(*) AS cnt FROM rss_subscriptions WHERE enabled=1').get() as { cnt: number };
+    const fv = this.stmt('SELECT COUNT(*) AS cnt FROM user_favorites').get() as { cnt: number };
+    return {
+      totalWatchedCount: Number(wh?.total || 0), completedCount: Number(wh?.comp || 0),
+      totalWatchSec: Math.round(Number(wh?.sec || 0)), totalFreedBytes: Number(cl?.freed || 0),
+      activeSubscriptions: Number(ms?.cnt || 0), activeRssCount: Number(rs?.cnt || 0),
+      favoritesCount: Number(fv?.cnt || 0),
+    };
+  }
 }

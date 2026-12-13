@@ -12,6 +12,7 @@ import { MediaStateStore } from './services/state.js';
 import { CleanupService } from './services/cleanup.js';
 import { TmdbService } from './services/tmdb.js';
 import { HubService, NotifierService, RssService, syncTrackersToQbit } from './services/hub-rss.js';
+import { MediaSubscriptionService } from './services/subscriptions.js';
 import { registerCoreRoutes } from './routes/core.js';
 import { registerLibraryRoutes } from './routes/library.js';
 import { killAllFfmpeg, registerStreamRoutes } from './routes/stream.js';
@@ -20,7 +21,7 @@ import { registerHubRoutes } from './routes/hub.js';
 export interface AppContext {
   app: FastifyInstance; db: AppDatabase; qbit: IQBittorrentClient; state: MediaStateStore;
   cleanup: CleanupService; tmdb: TmdbService; notifier: NotifierService; hub: HubService;
-  rss: RssService; close: () => Promise<void>;
+  rss: RssService; subscriptions: MediaSubscriptionService; close: () => Promise<void>;
 }
 
 export async function buildApp(
@@ -41,6 +42,7 @@ export async function buildApp(
   state.attach({ cleanup, tmdb });
   const hub = new HubService(db, state, config, tmdb);
   const rss = new RssService(db, hub, notifier, config);
+  const subscriptions = new MediaSubscriptionService(db, hub, notifier, config);
   const requireAuth = createAuthHook(config.jwtSecret);
 
   const app = Fastify({
@@ -66,7 +68,7 @@ export async function buildApp(
   });
   await registerLibraryRoutes(app, { config, db, qbit, cleanup, state, tmdb, requireAuth });
   await registerStreamRoutes(app, { config, db, state, qbit, requireAuth });
-  await registerHubRoutes(app, { db, hub, rss, state, requireAuth });
+  await registerHubRoutes(app, { db, hub, rss, subscriptions, tmdb, state, requireAuth });
 
   if (fs.existsSync(config.webDistDir)) {
     await app.register(fastifyStatic, { root: config.webDistDir, prefix: '/', wildcard: false });
@@ -81,17 +83,18 @@ export async function buildApp(
     state.startSync();
     cleanup.startScheduler(30_000);
     rss.startScheduler(60_000);
+    subscriptions.startScheduler(60_000);
   }
 
   let closed = false;
   const close = async () => {
     if (closed) return;
     closed = true;
-    state.stopSync(); cleanup.stopScheduler(); rss.stopScheduler();
+    state.stopSync(); cleanup.stopScheduler(); rss.stopScheduler(); subscriptions.stopScheduler();
     core.closeSseClients(); killAllFfmpeg();
     await app.close();
     db.close();
   };
 
-  return { app, db, qbit, state, cleanup, tmdb, notifier, hub, rss, close };
+  return { app, db, qbit, state, cleanup, tmdb, notifier, hub, rss, subscriptions, close };
 }

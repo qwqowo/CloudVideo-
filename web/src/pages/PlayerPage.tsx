@@ -6,7 +6,10 @@ import {
   buildNativeCueCss, buildStyledNativeVtt, EMPTY_CUE_INDEX, loadSubStylePrefs,
   parseWebVttCues, sanitizeSubStyle, saveSubStylePrefs, type CueIndex, type SubStylePrefs,
 } from '../lib/subtitles';
-import { ExternalLinksRow, PLAYBACK_SPEEDS, PlayerHud } from '../components/PlayerHud';
+import {
+  buildVideoFilterCss, DEFAULT_PICTURE_LAB, ExternalLinksRow, PLAYBACK_SPEEDS, PlayerHud,
+  type AspectMode, type PictureLabPrefs,
+} from '../components/PlayerHud';
 import { OnlineSubModal, SubtitleOverlay, SubtitleStudio } from '../components/PlayerSubtitles';
 import { Badge, Skeleton, useToast } from '../components/ui';
 
@@ -34,6 +37,9 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({ torrentHash, fileIndex, 
   const [audioTrack, setAudioTrack] = useState(0);
   const [remuxOffset, setRemuxOffset] = useState(0);
   const [playbackRate, setPlaybackRate] = useState(1);
+  const [aspectMode, setAspectMode] = useState<AspectMode>('contain');
+  const [skipIntroSec, setSkipIntroSec] = useState(85);
+  const [pictureLab, setPictureLab] = useState<PictureLabPrefs>(DEFAULT_PICTURE_LAB);
   const [sub, setSub] = useState({ id: '', offset: 0, studioOpen: false, onlineOpen: false, uploading: false });
   const [cueIndex, setCueIndex] = useState<CueIndex>(EMPTY_CUE_INDEX);
   const [fallbackSubUrl, setFallbackSubUrl] = useState('');
@@ -133,6 +139,19 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({ torrentHash, fileIndex, 
   }, [loadMedia, flushAndClear]);
 
   useEffect(() => {
+    const ctrl = new AbortController();
+    setSkipIntroSec(85);
+    void apiFetch<{ skipIntroSec: number }>(`/api/media/${encodeURIComponent(torrentHash)}/prefs`, { signal: ctrl.signal, timeoutMs: 6000 })
+      .then((r) => {
+        if (!ctrl.signal.aborted && Number.isFinite(r.skipIntroSec)) {
+          setSkipIntroSec(Math.min(300, Math.max(10, Math.round(r.skipIntroSec))));
+        }
+      })
+      .catch(() => { /* fallback 85s */ });
+    return () => ctrl.abort();
+  }, [torrentHash]);
+
+  useEffect(() => {
     mountedRef.current = true;
     const t = timersRef.current;
     return () => {
@@ -226,6 +245,35 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({ torrentHash, fileIndex, 
     showControls();
   }, [mode, remuxOffset, flashHud, showControls]);
   const selectRate = useCallback((rate: number) => { prefsRef.current.rate = rate; setPlaybackRate(rate); if (videoRef.current) videoRef.current.playbackRate = rate; flashHud(`${rate}x 倍速`); }, [flashHud]);
+  const cycleAspect = useCallback(() => {
+    setAspectMode((cur) => {
+      const next: AspectMode = cur === 'contain' ? 'cover' : cur === 'cover' ? 'fill' : 'contain';
+      flashHud(next === 'contain' ? '画面：原比例适应' : next === 'cover' ? '画面：铺满去黑边' : '画面：全屏拉伸');
+      return next;
+    });
+  }, [flashHud]);
+  const updateSkipIntroSec = useCallback((sec: number) => {
+    const clamped = Math.min(300, Math.max(10, Math.round(sec)));
+    setSkipIntroSec(clamped);
+    flashHud(`本剧跳片头：+${clamped}s`);
+    void apiFetch(`/api/media/${encodeURIComponent(torrentHash)}/prefs`, {
+      method: 'PUT', body: JSON.stringify({ skipIntroSec: clamped }), timeoutMs: 8000,
+    }).catch(() => { /* keep optimistic local value */ });
+  }, [torrentHash, flashHud]);
+
+  const updatePictureLab = useCallback((patch: Partial<PictureLabPrefs>) => {
+    setPictureLab((cur) => ({
+      brightness: Math.min(140, Math.max(70, Math.round(patch.brightness ?? cur.brightness))),
+      contrast: Math.min(140, Math.max(80, Math.round(patch.contrast ?? cur.contrast))),
+      saturation: Math.min(150, Math.max(80, Math.round(patch.saturation ?? cur.saturation))),
+    }));
+  }, []);
+
+  const resetPictureLab = useCallback(() => {
+    setPictureLab(DEFAULT_PICTURE_LAB);
+    flashHud('画质已还原默认');
+  }, [flashHud]);
+
   const switchMode = useCallback((next: 'direct' | 'remux', atSec?: number) => {
     setDirectError(false);
     const pos = Math.max(0, atSec && atSec > 0 ? atSec : getCurrentSec());
@@ -257,6 +305,8 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({ torrentHash, fileIndex, 
         flashHud(v.volume === 0 ? '已静音' : `音量 ${Math.round(v.volume * 100)}%`);
       } else if (k === 'm') { v.muted = !v.muted; flashHud(v.muted ? '已静音' : `音量 ${Math.round(v.volume * 100)}%`); }
       else if (k === 'f') toggleFullscreen();
+      else if (k === 's') { e.preventDefault(); seekBy(skipIntroSec); }
+      else if (k === 'a') { e.preventDefault(); cycleAspect(); }
       else if (k === 'c') { setSub((s) => ({ ...s, studioOpen: !s.studioOpen })); showControls(); }
       else if (e.key === ']' || e.key === '[') {
         const idx = PLAYBACK_SPEEDS.indexOf(playbackRate as (typeof PLAYBACK_SPEEDS)[number]);
@@ -265,7 +315,7 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({ torrentHash, fileIndex, 
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [sub.onlineOpen, sub.studioOpen, playbackRate, nextEpisode, onSelectEpisode, togglePlay, seekBy, flashHud, toggleFullscreen, showControls, selectRate]);
+  }, [sub.onlineOpen, sub.studioOpen, playbackRate, skipIntroSec, nextEpisode, onSelectEpisode, togglePlay, seekBy, flashHud, toggleFullscreen, showControls, selectRate, cycleAspect]);
 
   const onTouch = (kind: 'start' | 'move' | 'end', e: React.TouchEvent<HTMLDivElement>) => {
     const s = touchRef.current;
@@ -338,7 +388,9 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({ torrentHash, fileIndex, 
   };
 
   const hudActions = useMemo(() => ({
-    back: handleBack, togglePlay, seekBy, seekTo, switchMode, selectRate, toggleFullscreen, selectEpisode: onSelectEpisode,
+    back: handleBack, togglePlay, seekBy, seekTo, switchMode, selectRate, cycleAspect,
+    setSkipIntroSec: updateSkipIntroSec, updatePictureLab, resetPictureLab,
+    toggleFullscreen, selectEpisode: onSelectEpisode,
     selectAudio: (idx: number, sec: number) => { setAudioTrack(idx); switchMode('remux', sec); },
     toggleSubStudio: () => { setSub((s) => ({ ...s, studioOpen: !s.studioOpen })); showControls(); },
     openOnlineSub: () => { if (document.fullscreenElement) void document.exitFullscreen(); setSub((s) => ({ ...s, studioOpen: false, onlineOpen: true })); },
@@ -348,7 +400,9 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({ torrentHash, fileIndex, 
     persistVol: (v: number, m: boolean) => { prefsRef.current.volume = v; prefsRef.current.muted = m; },
     setPlaying: (playing: boolean) => setUi((u) => (u.playing === playing ? u : { ...u, playing })),
     notify: (m: string, isErr?: boolean) => (isErr ? toast.err(m) : toast.ok(m)),
-  }), [handleBack, togglePlay, seekBy, seekTo, switchMode, selectRate, toggleFullscreen, onSelectEpisode, showControls, handleMarkWatched, toast]);
+  }), [handleBack, togglePlay, seekBy, seekTo, switchMode, selectRate, cycleAspect, updateSkipIntroSec, updatePictureLab, resetPictureLab, toggleFullscreen, onSelectEpisode, showControls, handleMarkWatched, toast]);
+
+  const videoFilterCss = useMemo(() => buildVideoFilterCss(pictureLab), [pictureLab]);
 
   const streamSrc = probeData ? (mode === 'direct' ? probeData.urls.direct : `${probeData.urls.remux}${probeData.urls.remux.includes('?') ? '&' : '?'}start=${remuxOffset}&audio=${audioTrack}`) : '';
   const epMeta = useMemo(() => { const pos = episodes.findIndex((e) => e.index === fileIndex); return pos >= 0 && episodes.length > 1 ? parseEpisodeLabel(episodes[pos].name, pos) : null; }, [episodes, fileIndex]);
@@ -392,14 +446,16 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({ torrentHash, fileIndex, 
                   onPause={() => void reportProgress(getCurrentSec(), true)}
                   onEnded={() => void reportProgress(probeData.probe.durationSec || videoRef.current?.duration || getCurrentSec(), true)}
                   onError={() => { if (mode === 'direct') setDirectError(true); }}
-                  className={ui.stageFs ? 'cloudvideo-player w-full h-full object-contain bg-black' : 'cloudvideo-player w-full aspect-video bg-black'}>
+                  style={videoFilterCss ? { filter: videoFilterCss } : undefined}
+                  className={`cloudvideo-player w-full bg-black ${ui.stageFs ? 'h-full' : 'aspect-video'} ${aspectMode === 'cover' ? 'object-cover' : aspectMode === 'fill' ? 'object-fill' : 'object-contain'}`}>
                   {activeSub && trackSrc && <track key={`${activeSub.id}-${subTrackRev}`} kind="subtitles" src={trackSrc} label={activeSub.title} default={useNativeTrack} />}
                 </video>
                 <SubtitleOverlay videoRef={videoRef} streamSrc={streamSrc} mode={mode} remuxOffset={remuxOffset} cueIndex={cueIndex} subOffsetSec={sub.offset} subStyle={subStyle} stageFullscreen={ui.stageFs} nativeVideoFullscreen={ui.nativeFs} hudVisible={hudVisible} enabled={Boolean(activeSub)} />
                 <SubtitleStudio open={sub.studioOpen} subtitles={probeData.probe.subtitles} selectedSubId={sub.id} uploadingSub={sub.uploading} subStyle={subStyle} subOffsetSec={sub.offset}
                   onSelectSub={(id) => setSub((s) => ({ ...s, id, offset: 0 }))} onUploadFile={(f) => void handleSubtitleUpload(f)} onOpenOnlineSearch={hudActions.openOnlineSub}
                   onUpdateStyle={updateSubStyle} onOffsetChange={(fn) => setSub((s) => ({ ...s, offset: fn(s.offset) }))} onClose={() => setSub((s) => ({ ...s, studioOpen: false }))} />
-                <PlayerHud videoRef={videoRef} streamSrc={streamSrc} probeData={probeData} displayTitle={displayTitle} mode={mode} remuxOffset={remuxOffset} audioTrack={audioTrack} playbackRate={playbackRate}
+                <PlayerHud videoRef={videoRef} streamSrc={streamSrc} probeData={probeData} displayTitle={displayTitle} mode={mode} remuxOffset={remuxOffset} audioTrack={audioTrack} playbackRate={playbackRate} aspectMode={aspectMode}
+                  skipIntroSec={skipIntroSec} pictureLab={pictureLab}
                   liveDownload={liveDownload} hasSubtitle={Boolean(sub.id)} subStudioOpen={sub.studioOpen} stageFullscreen={ui.stageFs} controlsVisible={ui.chrome} gestureHud={ui.hud} longPress2x={ui.lp2x}
                   episodesCount={episodes.length} episodeDrawerOpen={ui.drawer} nextEpisode={nextEpisode} actions={hudActions} />
               </div>

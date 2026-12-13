@@ -34,6 +34,9 @@ const tmdbBindSchema = z.object({
 const progressSchema = z.object({ torrentHash: z.string().min(8), fileIndex: z.number().int().min(0), positionSec: z.number().min(0), durationSec: z.number().min(0), relativePath: z.string().optional(), sizeBytes: z.number().min(0).optional() });
 const watchedSchema = z.object({ immediate: z.boolean().optional().default(false), relativePath: z.string().optional(), sizeBytes: z.number().min(0).optional() });
 const pinSchema = z.object({ pinned: z.boolean(), relativePath: z.string().optional(), sizeBytes: z.number().min(0).optional() });
+const favoriteSchema = z.object({ favorite: z.boolean() });
+const seriesPrefsSchema = z.object({ skipIntroSec: z.number().finite() });
+const HASH_PARAM_RE = /^[a-zA-Z0-9_-]{4,128}$/;
 
 async function withQbit<T>(reply: FastifyReply, errMsg: string, fn: () => Promise<T>): Promise<T | FastifyReply> {
   try { return await fn(); } catch (err) { return reply.code(502).send({ error: 'QBittorrentError', message: err instanceof Error ? err.message : errMsg }); }
@@ -179,4 +182,26 @@ export async function registerLibraryRoutes(
   }));
   app.post('/api/media/:hash/:fileIndex/cancel-delete', auth, withFileIdx((h, idx) => ({ ok: true, item: cleanup.cancelScheduledDelete(h, idx) })));
   app.delete('/api/media/:hash/:fileIndex', auth, withFileIdx(async (h, idx) => ({ ok: true, ...(await cleanup.unloadFile(h, idx, 'manual_unload')) })));
+
+  app.get('/api/favorites', auth, async () => ({ hashes: db.listFavorites() }));
+  app.post('/api/favorites/:hash', auth, async (req, reply) => {
+    const hash = String((req.params as { hash: string }).hash || '').trim();
+    if (!HASH_PARAM_RE.test(hash)) return reply.code(400).send({ error: 'Bad Request', message: '无效的影片哈希' });
+    const d = parseBody(favoriteSchema, req.body, reply, '收藏参数无效');
+    if (!d) return;
+    return { ok: true, favorite: d.favorite, hashes: db.setFavorite(hash, d.favorite) };
+  });
+
+  app.get('/api/media/:hash/prefs', auth, async (req, reply) => {
+    const hash = String((req.params as { hash: string }).hash || '').trim();
+    if (!HASH_PARAM_RE.test(hash)) return reply.code(400).send({ error: 'Bad Request', message: '无效的影片哈希' });
+    return db.getMediaSeriesPrefs(hash);
+  });
+  app.put('/api/media/:hash/prefs', auth, async (req, reply) => {
+    const hash = String((req.params as { hash: string }).hash || '').trim();
+    if (!HASH_PARAM_RE.test(hash)) return reply.code(400).send({ error: 'Bad Request', message: '无效的影片哈希' });
+    const d = parseBody(seriesPrefsSchema, req.body, reply, '跳过片头参数无效');
+    if (!d) return;
+    return { ok: true, ...db.setMediaSeriesPrefs(hash, d.skipIntroSec) };
+  });
 }

@@ -45,6 +45,17 @@ export interface TmdbCacheRecord {
 export interface TmdbSearchCandidate {
   tmdbId: number; mediaType: 'movie' | 'tv'; title: string; originalTitle: string; englishTitle?: string;
   year: string; overview: string; rating: number; posterUrl: string; backdropUrl: string; isAnime?: boolean;
+  bangumiId?: number; source?: 'tmdb' | 'bangumi' | 'itunes'; airDate?: string;
+}
+export interface BangumiCalendarItem {
+  bangumiId: number; title: string; originalTitle: string; posterUrl: string; backdropUrl?: string;
+  rating: number; airDate: string; weekday: number; summary: string; overview?: string;
+}
+export interface BangumiCalendarDay {
+  weekday: number; weekdayLabel: string; isToday: boolean; items: BangumiCalendarItem[];
+}
+export interface BangumiCalendarResponse {
+  source: 'bangumi'; todayWeekday: number; updatedAt: number; days: BangumiCalendarDay[]; error?: string;
 }
 export interface WatchHistoryRecord {
   id: number; torrentHash: string; fileIndex: number; title: string; fileName: string; mediaCategory: string;
@@ -56,6 +67,37 @@ export interface SpeedTestRecord { id: number; createdAt: number; pingMs: number
 export interface EnqueueTorrentInput {
   magnetUrl?: string; torrentBuffer?: Buffer; filename?: string; sequential?: boolean;
   firstLastPiecePrio?: boolean; paused?: boolean; bingeMode?: boolean; bingeWindow?: number; tmdbCandidate?: TmdbSearchCandidate;
+}
+
+export type SubscriptionKind = 'anime' | 'tv' | 'movie';
+export type QualityPreference = '4K' | '1080P' | '720P' | 'ANY';
+export type QualityProfile = '4k_collector' | '1080p_sweetspot' | 'fast_upgrade' | 'anime_chs' | 'custom';
+export type MediaSubscriptionStatus = 'active' | 'paused' | 'completed';
+
+export interface MediaSubscriptionRecord {
+  id: number; kind: SubscriptionKind; title: string; originalTitle: string; searchQuery: string;
+  tmdbId: number | null; mediaType: 'movie' | 'tv'; year: string; posterUrl: string; backdropUrl: string;
+  rating: number; overview: string; season: number; startEpisode: number; lastEpisode: number;
+  fansubGroup: string; rssUrl: string; preferredQuality: QualityPreference; qualityProfile: QualityProfile;
+  preferChineseSub: boolean; excludeCam: boolean; autoUpgrade: boolean; minSeeders: number;
+  minSizeMb: number; maxSizeMb: number; includeRegex: string; excludeRegex: string; intervalMin: number;
+  bingeMode: boolean; status: MediaSubscriptionStatus; bestQualityScore: number; matchedCount: number;
+  lastCheckedAt: number | null; lastError: string; createdAt: number; updatedAt: number;
+}
+
+export interface MediaSubscriptionItemRecord {
+  id: number; subscriptionId: number; itemKey: string; title: string; episode: number | null;
+  fansub: string; resolution: string; qualityScore: number; sizeBytes: number; seeders: number;
+  pushed: boolean; reason: string; createdAt: number;
+}
+
+export interface MediaSubscriptionFeedItem extends MediaSubscriptionItemRecord {
+  subscriptionTitle: string; subscriptionKind: SubscriptionKind; posterUrl: string;
+}
+
+export interface PersonalStatsSummary {
+  totalWatchedCount: number; completedCount: number; totalWatchSec: number; totalFreedBytes: number;
+  activeSubscriptions: number; activeRssCount: number; favoritesCount: number;
 }
 
 export type Limiter = <T>(fn: () => Promise<T>) => Promise<T>;

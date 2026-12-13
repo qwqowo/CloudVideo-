@@ -3,6 +3,8 @@ import { z } from 'zod';
 import type { AppDatabase } from '../db.js';
 import { parseBody, parsePositiveInt, validateSafeRegex, type RequireAuthHook } from '../types.js';
 import type { HubCategory, HubService, HubSort, RssService } from '../services/hub-rss.js';
+import { applyQualityProfileDefaults, buildSafeTitleRegex, type MediaSubscriptionService } from '../services/subscriptions.js';
+import type { TmdbService } from '../services/tmdb.js';
 import type { MediaStateStore } from '../services/state.js';
 
 const httpUrl = z.string().trim().url().refine((v) => /^https?:\/\//i.test(v), '仅支持 http(s):// 地址');
@@ -31,6 +33,42 @@ const rssCreateSchema = z.object({
 const rssUpdateSchema = rssCreateSchema.partial();
 const rssPreviewSchema = z.object({ ...rssRuleFields, subscriptionId: z.number().int().positive().optional() });
 
+const mediaSubCreateSchema = z.object({
+  kind: z.enum(['anime', 'tv', 'movie']).default('anime'),
+  title: z.string().trim().min(1).max(160),
+  originalTitle: z.string().max(160).optional().default(''),
+  searchQuery: z.string().max(160).optional().default(''),
+  tmdbId: z.number().int().nullable().optional().default(null),
+  mediaType: z.enum(['movie', 'tv']).optional(),
+  year: z.string().max(10).optional().default(''),
+  posterUrl: z.string().max(500).optional().default(''),
+  backdropUrl: z.string().max(500).optional().default(''),
+  rating: z.number().min(0).max(10).optional().default(0),
+  overview: z.string().max(1200).optional().default(''),
+  season: z.number().int().min(0).max(99).optional(),
+  startEpisode: z.number().int().min(1).max(9999).optional().default(1),
+  fansubGroup: z.string().max(200).optional().default(''),
+  rssUrl: httpUrl.or(z.literal('')).optional().default(''),
+  preferredQuality: z.enum(['4K', '1080P', '720P', 'ANY']).optional().default('1080P'),
+  qualityProfile: z.enum(['4k_collector', '1080p_sweetspot', 'fast_upgrade', 'anime_chs', 'custom']).optional().default('custom'),
+  preferChineseSub: z.boolean().optional().default(true),
+  excludeCam: z.boolean().optional().default(true),
+  autoUpgrade: z.boolean().optional().default(false),
+  minSeeders: z.number().int().min(0).max(1000).optional(),
+  minSizeMb: z.number().int().min(0).max(500000).optional().default(0),
+  maxSizeMb: z.number().int().min(0).max(500000).optional().default(0),
+  includeRegex: z.string().max(300).optional().default(''),
+  excludeRegex: z.string().max(300).optional().default(''),
+  intervalMin: z.number().int().min(5).max(1440).optional().default(60),
+  bingeMode: z.boolean().optional().default(false),
+  status: z.enum(['active', 'paused', 'completed']).optional().default('active'),
+});
+const mediaSubUpdateSchema = mediaSubCreateSchema.partial();
+const mediaSubBatchSchema = z.object({ subscriptions: z.array(mediaSubCreateSchema).min(1).max(30) });
+const mediaSubPreviewSchema = mediaSubCreateSchema.extend({ subscriptionId: z.number().int().positive().optional(), bestQualityScore: z.number().int().min(0).optional() });
+const parseRssSchema = z.object({ feedUrl: httpUrl });
+const DISCOVER_CATS = ['trending', 'movie', 'tv', 'anime', 'upcoming'] as const;
+
 const CATS: HubCategory[] = ['all', 'movies', 'tv', 'anime'];
 const SORTS: HubSort[] = ['seeders', 'date', 'size_asc', 'size_desc'];
 
@@ -45,9 +83,11 @@ function checkRules(reply: FastifyReply, inc?: string, exc?: string, minMb?: num
 
 export async function registerHubRoutes(
   app: FastifyInstance,
-  deps: { db: AppDatabase; hub: HubService; rss: RssService; state?: MediaStateStore; requireAuth: RequireAuthHook }
+  deps: { db: AppDatabase; hub: HubService; rss: RssService; subscriptions: MediaSubscriptionService; tmdb: TmdbService; state?: MediaStateStore; requireAuth: RequireAuthHook }
 ): Promise<void> {
-  const { db, hub, rss, requireAuth } = deps, auth = { preHandler: requireAuth };
+  const { db, hub, rss, subscriptions, tmdb, requireAuth } = deps, auth = { preHandler: requireAuth };
+  if (deps.state) subscriptions.attachState(deps.state);
+  subscriptions.attachTmdb(tmdb);
   const byId = (fn: (id: number, req: FastifyRequest, reply: FastifyReply) => unknown, msg = '无效 ID') =>
     async (req: FastifyRequest, reply: FastifyReply) => {
       const id = parsePositiveInt((req.params as { id: string }).id);
@@ -120,4 +160,102 @@ export async function registerHubRoutes(
     return { ok: true, summary: await rss.runSubscription(sub), subscription: db.getRssSubscription(id) };
   }));
   app.get('/api/rss/subscriptions/:id/history', auth, byId((id) => ({ items: db.listRssSeenItems(id, 80) })));
+
+  app.get('/api/discover/calendar', auth, async () => tmdb.getBangumiCalendar());
+
+  app.get('/api/discover', auth, async (req, reply) => {
+    const rawCat = String((req.query as { category?: string }).category || 'trending');
+    const category = (DISCOVER_CATS as readonly string[]).includes(rawCat) ? (rawCat as (typeof DISCOVER_CATS)[number]) : 'trending';
+    const configured = Boolean(db.getSettings().tmdbApiKey.trim());
+    if (!configured) {
+      return { category, tmdbConfigured: false, source: 'public' as const, items: await tmdb.discoverPublicMedia(category) };
+    }
+    try { return { category, tmdbConfigured: true, source: 'tmdb' as const, items: await tmdb.discoverMedia(category) }; }
+    catch (err) { return reply.code(502).send({ error: 'TmdbDiscoverError', message: err instanceof Error ? err.message : 'TMDB 热门发现加载失败' }); }
+  });
+
+  app.get('/api/discover/search', auth, async (req, reply) => {
+    const q = String((req.query as { q?: string }).q || '').trim();
+    if (!q) return reply.code(400).send({ error: 'Bad Request', message: '请输入搜索片名' });
+    const configured = Boolean(db.getSettings().tmdbApiKey.trim());
+    if (!configured) {
+      return { tmdbConfigured: false, source: 'public' as const, items: await tmdb.searchPublicMedia(q) };
+    }
+    try { return { tmdbConfigured: true, source: 'tmdb' as const, items: await tmdb.resolveBilingualSuggestions(q) }; }
+    catch (err) { return reply.code(502).send({ error: 'TmdbSearchError', message: err instanceof Error ? err.message : 'TMDB 搜索失败' }); }
+  });
+
+  app.get('/api/subscriptions', auth, async () => ({ subscriptions: db.listMediaSubscriptions() }));
+  app.get('/api/subscriptions/feed', auth, async (req) => {
+    const rawLimit = Number((req.query as { limit?: string }).limit || 40);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.round(rawLimit))) : 40;
+    return { items: db.listMediaSubFeed(limit) };
+  });
+  app.post('/api/subscriptions', auth, async (req, reply) => {
+    const data = parseBody(mediaSubCreateSchema, req.body, reply, '智能订阅参数无效');
+    if (!data || !checkRules(reply, data.includeRegex, data.excludeRegex, data.minSizeMb, data.maxSizeMb)) return;
+    const prepared = applyQualityProfileDefaults((req.body && typeof req.body === 'object' ? req.body as Record<string, unknown> : {}), data);
+    return { ok: true, subscription: db.createMediaSubscription(prepared) };
+  });
+  app.post('/api/subscriptions/batch', auth, async (req, reply) => {
+    const data = parseBody(mediaSubBatchSchema, req.body, reply, '批量订阅参数无效（单次最多 30 条）');
+    if (!data) return;
+    const rawList = Array.isArray((req.body as { subscriptions?: unknown[] } | null)?.subscriptions)
+      ? ((req.body as { subscriptions: unknown[] }).subscriptions)
+      : [];
+    const rssCount = new Map<string, number>();
+    for (const s of db.listMediaSubscriptions()) {
+      const u = s.rssUrl.trim().toLowerCase();
+      if (u) rssCount.set(u, (rssCount.get(u) || 0) + 1);
+    }
+    for (const item of data.subscriptions) {
+      const u = item.rssUrl.trim().toLowerCase();
+      if (u) rssCount.set(u, (rssCount.get(u) || 0) + 1);
+    }
+    const prepared = [];
+    for (let i = 0; i < data.subscriptions.length; i++) {
+      const item = data.subscriptions[i];
+      if (!checkRules(reply, item.includeRegex, item.excludeRegex, item.minSizeMb, item.maxSizeMb)) return;
+      const rawObj = rawList[i] && typeof rawList[i] === 'object' ? rawList[i] as Record<string, unknown> : {};
+      const next = applyQualityProfileDefaults(rawObj, item);
+      const u = next.rssUrl.trim().toLowerCase();
+      // Auto-scope aggregate RSS feeds so batch-imported bangumis only grab their own series
+      if (u && (rssCount.get(u) || 0) > 1 && !next.includeRegex.trim()) {
+        const autoRe = buildSafeTitleRegex([next.title, next.originalTitle].filter(Boolean));
+        if (autoRe) next.includeRegex = autoRe;
+      }
+      prepared.push(next);
+    }
+    const { created, skippedTitles } = db.createMediaSubscriptionsBatch(prepared);
+    return { ok: true, created, createdCount: created.length, skippedCount: skippedTitles.length, skippedTitles };
+  });
+  app.post('/api/subscriptions/preview', auth, async (req, reply) => {
+    const data = parseBody(mediaSubPreviewSchema, req.body, reply, '试跑参数无效');
+    if (!data || !checkRules(reply, data.includeRegex, data.excludeRegex, data.minSizeMb, data.maxSizeMb)) return;
+    try { return await subscriptions.previewSubscription(data); }
+    catch (err) { return reply.code(502).send({ error: 'SubPreviewError', message: err instanceof Error ? err.message : '试跑匹配失败' }); }
+  });
+  app.post('/api/subscriptions/parse-rss', auth, async (req, reply) => {
+    const data = parseBody(parseRssSchema, req.body, reply, '请输入合法的 RSS 订阅链接');
+    if (!data) return;
+    try { return { ok: true, analysis: await subscriptions.analyzeRssForBangumi(data.feedUrl) }; }
+    catch (err) { return reply.code(502).send({ error: 'RssAnalyzeError', message: err instanceof Error ? err.message : '解析 RSS 失败' }); }
+  });
+  app.post('/api/subscriptions/run-all', auth, async () => {
+    const summaries = await subscriptions.runDueSubscriptions(Date.now(), true);
+    return { ok: true, summaries, pushedTotal: summaries.reduce((s, x) => s + x.pushedCount, 0) };
+  });
+  app.put('/api/subscriptions/:id', auth, byId((id, req, reply) => {
+    const data = parseBody(mediaSubUpdateSchema, req.body, reply, '智能订阅参数无效');
+    if (!data || !checkRules(reply, data.includeRegex, data.excludeRegex, data.minSizeMb, data.maxSizeMb)) return;
+    const updated = db.updateMediaSubscription(id, data);
+    return updated ? { ok: true, subscription: updated } : reply.code(404).send({ error: 'Not Found', message: '智能订阅不存在' });
+  }, '智能订阅参数无效'));
+  app.delete('/api/subscriptions/:id', auth, byId((id) => { db.deleteMediaSubscription(id); return { ok: true }; }));
+  app.post('/api/subscriptions/:id/run', auth, byId(async (id, _req, reply) => {
+    const sub = db.getMediaSubscription(id);
+    if (!sub) return reply.code(404).send({ error: 'Not Found', message: '智能订阅不存在' });
+    return { ok: true, summary: await subscriptions.runSubscription(sub), subscription: db.getMediaSubscription(id) };
+  }));
+  app.get('/api/subscriptions/:id/history', auth, byId((id) => ({ items: db.listMediaSubItems(id, 80) })));
 }

@@ -10,6 +10,7 @@ export interface TmdbMeta {
   tmdbId: number; mediaType: 'movie' | 'tv' | string; title: string; originalTitle: string;
   englishTitle?: string; year: string; overview: string; rating: number;
   posterUrl: string; backdropUrl: string; isAnime?: boolean;
+  bangumiId?: number; source?: 'tmdb' | 'bangumi' | 'itunes' | string;
 }
 export interface TmdbCastMember { id: number; name: string; character: string; profileUrl: string }
 export interface TmdbMediaCredits {
@@ -140,7 +141,125 @@ export interface PlayerPageProps {
   torrentHash: string; fileIndex: number; torrentName: string;
   onBack: () => void; onSelectEpisode: (fileIndex: number) => void; onDataChanged: () => void;
 }
+export interface LibraryPageProps {
+  data: TorrentsResponse | null;
+  loading: boolean;
+  onRefresh: () => void;
+  onOpenAdd: () => void;
+  onGoDiscover: (q?: string) => void;
+  onGoAutoSub?: () => void;
+  onPlay: (h: string, i: number, n: string) => void;
+  initialDetailHash?: string | null;
+  onClearInitialDetail?: () => void;
+  demoMode?: boolean;
+  onToggleDemoMode?: () => void;
+}
 export interface HubPageProps {
-  initialSearchQuery?: string | null; onConsumedInitialQuery?: () => void;
-  onDownloaded?: (warning?: string) => void; onGoLibrary?: () => void;
+  initialSearchQuery?: string | null;
+  initialSubTab?: 'discover' | 'search' | 'autosub' | 'rss' | 'indexers' | null;
+  onConsumedInitialQuery?: () => void;
+  onDownloaded?: (warning?: string) => void;
+  onGoLibrary?: () => void;
+  demoMode?: boolean;
+}
+export type SubscriptionKind = 'anime' | 'tv' | 'movie';
+export type QualityPreference = '4K' | '1080P' | '720P' | 'ANY';
+export type QualityProfile = '4k_collector' | '1080p_sweetspot' | 'fast_upgrade' | 'anime_chs' | 'custom';
+export type MediaSubscriptionStatus = 'active' | 'paused' | 'completed';
+export interface MediaSubscriptionRecord {
+  id: number; kind: SubscriptionKind; title: string; originalTitle: string; searchQuery: string;
+  tmdbId: number | null; mediaType: 'movie' | 'tv'; year: string; posterUrl: string; backdropUrl: string;
+  rating: number; overview: string; season: number; startEpisode: number; lastEpisode: number;
+  fansubGroup: string; rssUrl: string; preferredQuality: QualityPreference;
+  qualityProfile?: QualityProfile; preferChineseSub: boolean;
+  excludeCam: boolean; autoUpgrade: boolean; minSeeders: number; minSizeMb: number; maxSizeMb: number;
+  includeRegex: string; excludeRegex: string; intervalMin: number; bingeMode: boolean;
+  status: MediaSubscriptionStatus; bestQualityScore: number; matchedCount: number;
+  lastCheckedAt: number | null; lastError: string; createdAt: number; updatedAt: number;
+}
+export interface MediaSubscriptionItemRecord {
+  id: number; subscriptionId: number; itemKey: string; title: string; episode: number | null;
+  fansub: string; resolution: string; qualityScore: number; sizeBytes: number; seeders: number;
+  pushed: boolean; reason: string; createdAt: number;
+}
+export interface MediaSubscriptionFeedItem extends MediaSubscriptionItemRecord {
+  subscriptionTitle: string;
+  subscriptionKind: SubscriptionKind;
+  posterUrl: string;
+}
+export type SubscriptionFeedItem = MediaSubscriptionFeedItem;
+export interface EvaluatedSubscriptionCandidate {
+  guid: string; title: string; magnetUrl: string; downloadUrl: string; sizeBytes: number; seeders: number; indexer: string;
+  itemKey: string; matched: boolean; selected: boolean; alreadyDownloaded: boolean; reason: string;
+  parsed: { fansub: string; season: number | null; episode: number | null; isBatch: boolean; isCam: boolean; resolution: string; source: string; codec: string; hdr: boolean; hasChineseSub: boolean; qualityScore: number };
+}
+export interface RssBangumiCluster {
+  key: string;
+  title: string;
+  originalTitle?: string;
+  suggestedKind: SubscriptionKind;
+  fansubGroups: string[];
+  resolutions: string[];
+  itemCount: number;
+  minEpisode: number | null;
+  maxEpisode: number | null;
+  hasChineseSub: boolean;
+  sampleTitle: string;
+  posterUrl: string;
+  rating: number;
+  suggestedIncludeRegex?: string;
+}
+export type ParsedRssBangumiCluster = RssBangumiCluster;
+export interface AnalyzedRssBangumi {
+  suggestedTitle: string; suggestedKind: SubscriptionKind; fansubGroups: string[]; resolutions: string[];
+  hasChineseSub: boolean; sampleCount: number;
+  samples: Array<{ title: string; fansub: string; episode: number | null; resolution: string; sizeBytes: number }>;
+  bangumis?: RssBangumiCluster[];
+}
+export interface BangumiCalendarItem {
+  bangumiId: number;
+  title: string;
+  originalTitle: string;
+  posterUrl: string;
+  backdropUrl?: string;
+  rating: number;
+  airDate: string;
+  weekday: number;
+  summary: string;
+  overview?: string;
+}
+export type DiscoverCalendarItem = BangumiCalendarItem;
+export interface BangumiCalendarDay {
+  weekday: number;
+  weekdayLabel: string;
+  isToday: boolean;
+  items: BangumiCalendarItem[];
+}
+export type DiscoverCalendarDay = BangumiCalendarDay;
+export interface DiscoverCalendarResponse {
+  source?: string;
+  todayWeekday?: number;
+  updatedAt?: number;
+  days: BangumiCalendarDay[];
+  error?: string;
+}
+export interface DiscoverItem extends TmdbMeta {
+  airDate?: string;
+}
+export interface DiscoverResponse {
+  source?: 'tmdb' | 'public';
+  tmdbConfigured: boolean;
+  category?: string;
+  items: DiscoverItem[];
+  error?: string;
+}
+export interface MediaSeriesPrefs {
+  skipIntroSec: number;
+}
+export interface FavoritesResponse {
+  hashes: string[];
+}
+export interface PersonalStatsSummary {
+  totalWatchedCount: number; completedCount: number; totalWatchSec: number; totalFreedBytes: number;
+  activeSubscriptions: number; activeRssCount: number; favoritesCount?: number;
 }
