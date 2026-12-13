@@ -1,9 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Activity, ArrowLeft, Camera, Check, ChevronDown, Copy, ExternalLink, FastForward, Film,
+  Activity, ArrowLeft, Check, ChevronRight, Copy, ExternalLink, FastForward, Film,
   Keyboard, Loader2, Maximize2, Minimize2, Pause, PictureInPicture2, Play, RectangleHorizontal,
-  Repeat, RotateCcw, RotateCw, Search, SkipForward, SlidersHorizontal, Sparkles, SunMedium,
-  Volume1, Volume2, VolumeX, X,
+  Repeat, RotateCcw, RotateCw, Search, Settings, SkipForward, SlidersHorizontal, Sparkles,
+  SunMedium, Volume1, Volume2, VolumeX, X,
 } from 'lucide-react';
 import type { DownloadLiveStatus, ProbeResponse } from '../types';
 import { copyToClipboard, formatDuration, formatSpeed } from '../lib/api';
@@ -64,7 +64,7 @@ export const ExternalLinksRow: React.FC<{
   );
 };
 
-type HudPopover = 'none' | 'speed' | 'audio' | 'external' | 'shortcuts' | 'picture' | 'skip';
+type HudPopover = 'none' | 'speed' | 'audio' | 'external' | 'shortcuts' | 'picture' | 'skip' | 'more';
 export type AspectMode = 'contain' | 'cover' | 'fill';
 
 export interface PlayerHudActions {
@@ -145,7 +145,6 @@ export const PlayerHud: React.FC<PlayerHudProps> = ({
   const [nextDismissed, setNextDismissed] = useState(false);
   const [countdown, setCountdown] = useState<number | null>(null);
   const [abLoop, setAbLoop] = useState<{ a: number | null; b: number | null }>({ a: null, b: null });
-  const [capturing, setCapturing] = useState(false);
 
   abLoopRef.current = abLoop;
   timeSecRef.current = timeSec;
@@ -212,49 +211,6 @@ export const PlayerHud: React.FC<PlayerHudProps> = ({
       actRef.current.notify('已关闭 A-B 循环复读');
     }
   }, [videoRef, mode, remuxOffset]);
-
-  const captureSnapshot = useCallback(() => {
-    const v = videoRef.current;
-    if (!v || v.readyState < 2 || v.videoWidth <= 0 || v.videoHeight <= 0) {
-      actRef.current.notify('视频画面尚未就绪，请稍后再截图', true);
-      return;
-    }
-    setCapturing(true);
-    try {
-      const canvas = document.createElement('canvas');
-      canvas.width = v.videoWidth;
-      canvas.height = v.videoHeight;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) throw new Error('浏览器不支持 Canvas 2D');
-      const cssFilter = buildVideoFilterCss(pictureLab);
-      if (cssFilter && 'filter' in ctx) ctx.filter = cssFilter;
-      ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
-
-      const snapSec = mode === 'remux' ? remuxOffset + (v.currentTime || 0) : (v.currentTime || 0);
-      const stamp = formatDuration(snapSec).replace(/:/g, '-');
-      const safeTitle = displayTitle.replace(/[\\/:*?"<>|]/g, '_').slice(0, 48) || 'cloudvideo';
-
-      canvas.toBlob((blob) => {
-        setCapturing(false);
-        if (!blob) {
-          actRef.current.notify('无法导出截图（片源可能受跨域安全策略限制）', true);
-          return;
-        }
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `${safeTitle}_${stamp}.png`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        window.setTimeout(() => URL.revokeObjectURL(url), 1500);
-        actRef.current.notify(`已保存高清截图 (${v.videoWidth}×${v.videoHeight} · ${formatDuration(snapSec)})`);
-      }, 'image/png');
-    } catch {
-      setCapturing(false);
-      actRef.current.notify('当前片源受浏览器跨域策略限制，无法直接导出 PNG 截图', true);
-    }
-  }, [videoRef, pictureLab, mode, remuxOffset, displayTitle]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -421,21 +377,106 @@ export const PlayerHud: React.FC<PlayerHudProps> = ({
       <div onClick={stop} onDoubleClick={stop} onTouchStart={stop} onTouchMove={stop} onTouchEnd={stop}
         className={`absolute inset-x-0 bottom-0 z-30 bg-gradient-to-t from-black/92 via-black/60 to-transparent pt-10 pb-3 px-3.5 sm:px-5 transition-opacity duration-200 ${showChrome ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}>
 
+        {/* Unified More Settings Popover (keeps the play bar ultra-clean) */}
+        {popover === 'more' && (
+          <div className="keep-dark absolute bottom-16 right-3 sm:right-5 z-40 w-64 max-w-[calc(100vw-28px)] rounded-2xl bg-[#111114]/95 border border-white/12 backdrop-blur-xl shadow-2xl p-2 text-xs text-zinc-200 space-y-0.5">
+            <button
+              type="button"
+              onClick={() => { actions.openOnlineSub(); setPopover('none'); }}
+              className="w-full px-3 py-2 rounded-xl flex items-center justify-between hover:bg-white/10 transition"
+            >
+              <span className="flex items-center gap-2.5"><Search className="w-3.5 h-3.5 text-zinc-400" />在线搜中文字幕</span>
+              <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => { actions.cycleAspect(); }}
+              className="w-full px-3 py-2 rounded-xl flex items-center justify-between hover:bg-white/10 transition"
+            >
+              <span className="flex items-center gap-2.5"><RectangleHorizontal className="w-3.5 h-3.5 text-zinc-400" />画面比例</span>
+              <span className="text-[11px] text-zinc-400">{aspectMode === 'contain' ? '适应' : aspectMode === 'cover' ? '铺满' : '拉伸'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setPopover('picture')}
+              className="w-full px-3 py-2 rounded-xl flex items-center justify-between hover:bg-white/10 transition"
+            >
+              <span className="flex items-center gap-2.5"><SunMedium className="w-3.5 h-3.5 text-zinc-400" />画质调节</span>
+              <span className="flex items-center gap-1 text-[11px] text-zinc-400">
+                {isPictureCustom ? '已调校' : '默认'}
+                <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setPopover('skip')}
+              className="w-full px-3 py-2 rounded-xl flex items-center justify-between hover:bg-white/10 transition"
+            >
+              <span className="flex items-center gap-2.5"><FastForward className="w-3.5 h-3.5 text-zinc-400" />片头跳过时长</span>
+              <span className="flex items-center gap-1 text-[11px] font-mono text-zinc-400">
+                +{skipIntroSec}s
+                <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
+              </span>
+            </button>
+
+            {probeData.probe.audioTracks.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setPopover('audio')}
+                className="w-full px-3 py-2 rounded-xl flex items-center justify-between hover:bg-white/10 transition"
+              >
+                <span className="flex items-center gap-2.5"><Volume2 className="w-3.5 h-3.5 text-zinc-400" />切换音轨</span>
+                <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setPopover('external')}
+              className="w-full px-3 py-2 rounded-xl flex items-center justify-between hover:bg-white/10 transition"
+            >
+              <span className="flex items-center gap-2.5"><ExternalLink className="w-3.5 h-3.5 text-zinc-400" />外部播放器 / 直链</span>
+              <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
+            </button>
+
+            {typeof document !== 'undefined' && document.pictureInPictureEnabled && (
+              <button
+                type="button"
+                onClick={async () => {
+                  setPopover('none');
+                  const v = videoRef.current;
+                  if (!v) return;
+                  try {
+                    if (document.pictureInPictureElement) await document.exitPictureInPicture();
+                    else await v.requestPictureInPicture();
+                  } catch { /* ignore */ }
+                }}
+                className="w-full px-3 py-2 rounded-xl flex items-center justify-between hover:bg-white/10 transition"
+              >
+                <span className="flex items-center gap-2.5"><PictureInPicture2 className="w-3.5 h-3.5 text-zinc-400" />画中画</span>
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Skip-Intro Duration Popover */}
         {popover === 'skip' && (
-          <div className="absolute bottom-16 left-4 sm:left-24 z-40 cinema-glass rounded-2xl p-3.5 w-64 space-y-3 shadow-2xl border border-white/15">
+          <div className="keep-dark absolute bottom-16 right-3 sm:right-5 z-40 rounded-2xl bg-[#111114]/95 border border-white/12 backdrop-blur-xl p-3.5 w-64 space-y-3 shadow-2xl text-white">
             <div className="flex items-center justify-between gap-2">
-              <div className="text-xs font-semibold text-white flex items-center gap-1.5">
-                <FastForward className="w-3.5 h-3.5 text-amber-300" />本剧跳过片头 (OP)
+              <div className="text-xs font-medium text-white flex items-center gap-1.5">
+                <FastForward className="w-3.5 h-3.5 text-zinc-300" />本剧跳过片头 (OP)
               </div>
-              <button type="button" aria-label="关闭" onClick={() => setPopover('none')} className="p-0.5 text-zinc-400 hover:text-white"><X className="w-3.5 h-3.5" /></button>
+              <button type="button" aria-label="返回" onClick={() => setPopover('more')} className="p-0.5 text-zinc-400 hover:text-white"><X className="w-3.5 h-3.5" /></button>
             </div>
             <div className="grid grid-cols-4 gap-1.5">
               {SKIP_INTRO_PRESETS.map((s) => (
                 <button
                   key={s} type="button"
                   onClick={() => actions.setSkipIntroSec(s)}
-                  className={`py-1.5 rounded-xl text-xs font-mono tabular-nums transition ${skipIntroSec === s ? 'bg-amber-400 text-zinc-950 font-semibold shadow-sm' : 'bg-white/[0.07] text-zinc-200 hover:bg-white/[0.15]'}`}
+                  className={`py-1.5 rounded-xl text-xs font-mono tabular-nums transition ${skipIntroSec === s ? 'bg-white text-zinc-950 font-semibold' : 'bg-white/[0.08] text-zinc-200 hover:bg-white/[0.15]'}`}
                 >
                   {s}s
                 </button>
@@ -445,11 +486,11 @@ export const PlayerHud: React.FC<PlayerHudProps> = ({
               <span className="text-[11px] text-zinc-400">微调 (10–300s)</span>
               <div className="flex items-center gap-1">
                 <button type="button" onClick={() => actions.setSkipIntroSec(Math.max(10, skipIntroSec - 5))} className="px-2 py-0.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.16] text-zinc-200 font-mono">-5</button>
-                <span className="px-2 font-mono text-amber-200 tabular-nums">{skipIntroSec}s</span>
+                <span className="px-2 font-mono text-white tabular-nums">{skipIntroSec}s</span>
                 <button type="button" onClick={() => actions.setSkipIntroSec(Math.min(300, skipIntroSec + 5))} className="px-2 py-0.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.16] text-zinc-200 font-mono">+5</button>
               </div>
             </div>
-            <button type="button" onClick={() => { actions.seekBy(skipIntroSec); setPopover('none'); }} className="w-full btn-ivory py-1.5 text-xs">
+            <button type="button" onClick={() => { actions.seekBy(skipIntroSec); setPopover('none'); }} className="w-full py-1.5 rounded-xl bg-white text-zinc-950 font-medium text-xs hover:bg-zinc-200 transition">
               立即快进 +{skipIntroSec}s
             </button>
           </div>
@@ -457,10 +498,10 @@ export const PlayerHud: React.FC<PlayerHudProps> = ({
 
         {/* Picture Lab Popover */}
         {popover === 'picture' && (
-          <div className="absolute bottom-16 right-3 sm:right-24 z-40 cinema-glass rounded-2xl p-4 w-72 max-w-[calc(100vw-28px)] space-y-3 shadow-2xl border border-white/15 text-xs">
+          <div className="keep-dark absolute bottom-16 right-3 sm:right-5 z-40 rounded-2xl bg-[#111114]/95 border border-white/12 backdrop-blur-xl p-4 w-72 max-w-[calc(100vw-28px)] space-y-3 shadow-2xl text-xs text-white">
             <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/[0.08]">
-              <span className="font-semibold text-white flex items-center gap-1.5">
-                <SunMedium className="w-3.5 h-3.5 text-amber-300" />实时画质调校 (Picture Lab)
+              <span className="font-medium text-white flex items-center gap-1.5">
+                <SunMedium className="w-3.5 h-3.5 text-zinc-300" />画质调节
               </span>
               <div className="flex items-center gap-1.5">
                 {isPictureCustom && (
@@ -476,64 +517,51 @@ export const PlayerHud: React.FC<PlayerHudProps> = ({
               <button
                 type="button"
                 onClick={() => actions.updatePictureLab({ brightness: 118, contrast: 108, saturation: 108 })}
-                className="py-1.5 px-2 rounded-xl bg-amber-400/15 hover:bg-amber-400/25 border border-amber-400/30 text-amber-200 text-[11px] font-medium transition"
+                className="py-1.5 px-2 rounded-xl bg-white/[0.08] hover:bg-white/[0.16] text-zinc-100 text-[11px] transition"
               >
                 暗部提亮
               </button>
               <button
                 type="button"
                 onClick={() => actions.updatePictureLab({ brightness: 106, contrast: 120, saturation: 124 })}
-                className="py-1.5 px-2 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/30 text-sky-200 text-[11px] font-medium inline-flex items-center justify-center gap-1 transition"
+                className="py-1.5 px-2 rounded-xl bg-white/[0.08] hover:bg-white/[0.16] text-zinc-100 text-[11px] inline-flex items-center justify-center gap-1 transition"
               >
-                <Sparkles className="w-3 h-3" />HDR 增强
+                <Sparkles className="w-3 h-3" />通透增强
               </button>
               <button
                 type="button"
                 onClick={actions.resetPictureLab}
-                className="py-1.5 px-2 rounded-xl bg-white/[0.07] hover:bg-white/[0.15] border border-white/10 text-zinc-200 text-[11px] transition"
+                className="py-1.5 px-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.14] text-zinc-300 text-[11px] transition"
               >
-                还原默认
+                默认
               </button>
             </div>
 
             <div className="space-y-2.5">
               {([
-                ['亮度 Brightness', 'brightness', 70, 140],
-                ['对比度 Contrast', 'contrast', 80, 140],
-                ['饱和度 Saturation', 'saturation', 80, 150],
+                ['亮度', 'brightness', 70, 140],
+                ['对比度', 'contrast', 80, 140],
+                ['饱和度', 'saturation', 80, 150],
               ] as const).map(([label, key, min, max]) => (
                 <div key={key} className="space-y-1">
                   <div className="flex items-center justify-between text-[11px] tabular-nums">
                     <span className="text-zinc-300">{label}</span>
-                    <span className={`font-mono ${pictureLab[key] !== 100 ? 'text-amber-300 font-semibold' : 'text-zinc-400'}`}>{pictureLab[key]}%</span>
+                    <span className={`font-mono ${pictureLab[key] !== 100 ? 'text-white font-semibold' : 'text-zinc-400'}`}>{pictureLab[key]}%</span>
                   </div>
                   <input
                     type="range" aria-label={label} min={min} max={max} step={2} value={pictureLab[key]}
                     onChange={(e) => actions.updatePictureLab({ [key]: Number(e.target.value) })}
-                    className="w-full accent-amber-400 cursor-pointer"
+                    className="w-full accent-white cursor-pointer"
                   />
                 </div>
               ))}
-            </div>
-
-            {/* Mobile Pro Tools Bridge (< md) */}
-            <div className="md:hidden pt-2.5 border-t border-white/[0.08] grid grid-cols-3 gap-1.5">
-              <button type="button" onClick={() => { actions.seekBy(skipIntroSec); setPopover('none'); }} className="py-1.5 px-2 rounded-xl bg-white/[0.07] text-amber-200 text-[11px] inline-flex items-center justify-center gap-1">
-                <FastForward className="w-3 h-3" />+{skipIntroSec}s
-              </button>
-              <button type="button" onClick={() => { toggleAbLoop(); setPopover('none'); }} className={`py-1.5 px-2 rounded-xl text-[11px] inline-flex items-center justify-center gap-1 ${abLoop.a !== null ? 'bg-amber-400/20 text-amber-200' : 'bg-white/[0.07] text-zinc-200'}`}>
-                <Repeat className="w-3 h-3" />A-B
-              </button>
-              <button type="button" onClick={() => { captureSnapshot(); setPopover('none'); }} className="py-1.5 px-2 rounded-xl bg-white/[0.07] text-zinc-200 text-[11px] inline-flex items-center justify-center gap-1">
-                <Camera className="w-3 h-3" />截图
-              </button>
             </div>
           </div>
         )}
 
         {/* Speed / Audio / External Popovers */}
         {(popover === 'speed' || popover === 'audio' || popover === 'external') && (
-          <div className={`absolute bottom-16 z-40 cinema-glass rounded-2xl shadow-2xl ${popover === 'speed' ? 'right-28 p-1.5 flex flex-col gap-0.5 w-24' : popover === 'audio' ? 'right-20 p-2 w-64 max-w-[calc(100vw-32px)] space-y-1' : 'right-12 p-3 w-64 space-y-2'}`}>
+          <div className={`keep-dark absolute bottom-16 z-40 rounded-2xl bg-[#111114]/95 border border-white/12 backdrop-blur-xl shadow-2xl text-white ${popover === 'speed' ? 'right-24 p-1.5 flex flex-col gap-0.5 w-24' : popover === 'audio' ? 'right-16 p-2 w-64 max-w-[calc(100vw-32px)] space-y-1' : 'right-5 p-3 w-64 space-y-2'}`}>
             {popover === 'speed' && PLAYBACK_SPEEDS.map((sp) => (
               <button key={sp} type="button" onClick={() => { actions.selectRate(sp); setPopover('none'); }} className={`px-3 py-1.5 rounded-xl text-xs tabular-nums text-left transition ${playbackRate === sp ? 'bg-white text-zinc-950 font-semibold' : 'text-zinc-300 hover:bg-white/10'}`}>{sp}x</button>
             ))}
@@ -605,34 +633,18 @@ export const PlayerHud: React.FC<PlayerHudProps> = ({
             onPointerUp={commitDrag} onKeyUp={commitDrag} className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-30" />
         </div>
 
-        {/* Control Row */}
+        {/* Minimalist Control Row (Infuse × Apple TV+ restraint) */}
         <div className="flex items-center justify-between gap-2 text-xs text-white">
           <div className="flex items-center gap-1 sm:gap-1.5 min-w-0">
-            <button type="button" onClick={actions.togglePlay} aria-label={isPlaying ? '暂停' : '播放'} className="min-w-[38px] min-h-[38px] rounded-full flex items-center justify-center hover:bg-white/15">{isPlaying ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current" />}</button>
-            <button type="button" onClick={() => actions.seekBy(-10)} aria-label="快退 10 秒" className={`hidden sm:inline-flex text-zinc-200 ${iconBtn}`}><RotateCcw className="w-3.5 h-3.5" /></button>
-            <button type="button" onClick={() => actions.seekBy(10)} aria-label="快进 10 秒" className={`hidden sm:inline-flex text-zinc-200 ${iconBtn}`}><RotateCw className="w-3.5 h-3.5" /></button>
-
-            {/* Configurable Per-Series Skip-Intro OP Pill */}
-            <div className="hidden md:inline-flex items-center rounded-full bg-white/10 border border-white/10 overflow-hidden">
-              <button
-                type="button"
-                onClick={() => actions.seekBy(skipIntroSec)}
-                aria-label={`跳过片头 ${skipIntroSec} 秒`}
-                title={`跳过片头 OP (+${skipIntroSec}s · 快捷键 S)`}
-                className="inline-flex items-center gap-1 min-h-[30px] pl-2.5 pr-1.5 hover:bg-white/15 text-[11px] text-amber-200 font-mono tabular-nums transition"
-              >
-                <FastForward className="w-3 h-3" />+{skipIntroSec}s
-              </button>
-              <button
-                type="button"
-                onClick={() => togglePop('skip')}
-                aria-label="自定义片头跳过时长"
-                title="自定义本剧跳过片头时长 (60/85/90/120s)"
-                className={`min-h-[30px] px-1.5 border-l border-white/10 hover:bg-white/15 transition ${popover === 'skip' ? 'bg-white text-zinc-950' : 'text-amber-200/80'}`}
-              >
-                <ChevronDown className="w-3 h-3" />
-              </button>
-            </div>
+            <button type="button" onClick={actions.togglePlay} aria-label={isPlaying ? '暂停' : '播放'} className="min-w-[38px] min-h-[38px] rounded-full flex items-center justify-center hover:bg-white/15 transition">
+              {isPlaying ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current" />}
+            </button>
+            <button type="button" onClick={() => actions.seekBy(-10)} aria-label="快退 10 秒" className={`hidden sm:inline-flex text-zinc-200 ${iconBtn}`}>
+              <RotateCcw className="w-3.5 h-3.5" />
+            </button>
+            <button type="button" onClick={() => actions.seekBy(10)} aria-label="快进 10 秒" className={`hidden sm:inline-flex text-zinc-200 ${iconBtn}`}>
+              <RotateCw className="w-3.5 h-3.5" />
+            </button>
 
             <div className="flex items-center gap-1.5">
               <button type="button" aria-label={effVol === 0 ? '取消静音' : '静音'} onClick={() => { const v = videoRef.current; if (!v) return; v.muted = !v.muted; if (!v.muted && v.volume === 0) v.volume = 0.6; }} className={iconBtn}>
@@ -646,52 +658,77 @@ export const PlayerHud: React.FC<PlayerHudProps> = ({
                   className="absolute inset-0 w-full h-full opacity-0 cursor-pointer" />
               </div>
             </div>
-            <span className="text-[11px] sm:text-xs text-zinc-200 tabular-nums whitespace-nowrap ml-1">{formatDuration(displaySec)}<span className="text-zinc-500 mx-1">/</span><span className="text-zinc-400">{formatDuration(totalDur)}</span></span>
+
+            <span className="text-[11px] sm:text-xs text-zinc-200 tabular-nums whitespace-nowrap ml-1">
+              {formatDuration(displaySec)}<span className="text-zinc-500 mx-1">/</span><span className="text-zinc-400">{formatDuration(totalDur)}</span>
+            </span>
+
+            {episodesCount > 1 && (
+              <button
+                type="button"
+                onClick={() => actions.seekBy(skipIntroSec)}
+                aria-label={`跳过片头 ${skipIntroSec} 秒`}
+                title={`跳过片头 (+${skipIntroSec}s · 快捷键 S)`}
+                className="hidden md:inline-flex items-center gap-1 ml-1 min-h-[28px] px-2.5 rounded-full text-[11px] font-mono tabular-nums text-zinc-300 hover:text-white hover:bg-white/15 transition"
+              >
+                <FastForward className="w-3 h-3" />+{skipIntroSec}s
+              </button>
+            )}
           </div>
 
-          <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
-            {/* A-B Loop */}
+          <div className="flex items-center gap-1 shrink-0">
             <button
-              type="button" onClick={toggleAbLoop}
-              aria-label="A-B 片段循环复读"
-              title="A-B 片段循环 (快捷键 B)：首次点设 A 点，二次设 B 点，三次清除"
-              className={`hidden md:inline-flex items-center gap-1 min-h-[32px] px-2.5 rounded-full text-[11px] font-mono transition ${abLoop.b !== null ? 'bg-amber-400 text-zinc-950 font-semibold shadow-sm' : abLoop.a !== null ? 'bg-amber-400/20 border border-amber-400/40 text-amber-200' : 'text-zinc-200 hover:bg-white/15'}`}
+              type="button"
+              onClick={() => togglePop('speed')}
+              aria-label="倍速设置"
+              className={`min-h-[34px] px-2.5 rounded-full text-[11px] font-medium tabular-nums transition ${popover === 'speed' ? 'bg-white text-zinc-950' : 'text-zinc-200 hover:bg-white/15'}`}
             >
-              <Repeat className="w-3 h-3" />
-              {abLoop.b !== null ? 'A-B' : abLoop.a !== null ? 'A→?' : 'A-B'}
+              {playbackRate}x
             </button>
 
-            {/* HD Frame Snapshot */}
-            <button
-              type="button" disabled={capturing} onClick={captureSnapshot}
-              aria-label="高清截图" title="保存当前帧为高清 PNG 截图"
-              className={`hidden md:inline-flex text-zinc-200 ${iconBtn}`}
-            >
-              <Camera className={`w-3.5 h-3.5 ${capturing ? 'animate-pulse text-amber-300' : ''}`} />
-            </button>
-
-            {/* Picture Lab */}
-            <button
-              type="button" onClick={() => togglePop('picture')}
-              aria-label="实时画质调校" title="画质调校 Picture Lab (快捷键 P)"
-              className={`relative ${iconBtn} ${popover === 'picture' ? 'bg-white text-zinc-950' : isPictureCustom ? 'bg-amber-400/20 text-amber-200' : 'text-zinc-200'}`}
-            >
-              <SunMedium className="w-3.5 h-3.5" />
-              {isPictureCustom && popover !== 'picture' && <span className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-amber-400" />}
-            </button>
-
-            <button type="button" onClick={() => togglePop('speed')} aria-label="倍速设置" className={`min-h-[34px] px-2.5 rounded-full text-[11px] font-medium tabular-nums transition ${popover === 'speed' ? 'bg-white text-zinc-950' : 'text-zinc-200 hover:bg-white/15'}`}>{playbackRate}x</button>
-            {probeData.probe.audioTracks.length > 0 && <button type="button" onClick={() => togglePop('audio')} aria-label="切换音轨" className={`hidden sm:inline-flex items-center gap-1 min-h-[34px] px-2.5 rounded-full text-[11px] transition ${popover === 'audio' ? 'bg-white text-zinc-950 font-medium' : 'text-zinc-200 hover:bg-white/15'}`}><Volume2 className="w-3.5 h-3.5" />音轨</button>}
-            <button type="button" onClick={actions.openOnlineSub} aria-label="在线搜中文字幕" title="在线搜字幕" className={`hidden sm:inline-flex text-sky-300 ${iconBtn}`}><Search className="w-3.5 h-3.5" /></button>
-            <button type="button" onClick={actions.toggleSubStudio} aria-label="字幕轨道与样式" className={`inline-flex items-center gap-1 min-h-[34px] px-2.5 rounded-full text-[11px] transition ${subStudioOpen ? 'bg-white text-zinc-950 font-medium' : 'text-zinc-100 hover:bg-white/15'}`}>
-              <SlidersHorizontal className="w-3.5 h-3.5" /><span className="hidden sm:inline">字幕</span>{hasSubtitle && !subStudioOpen && <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />}
-            </button>
-            <button type="button" onClick={actions.cycleAspect} aria-label="切换画面比例" title={`画面模式：${aspectMode === 'contain' ? '适应' : aspectMode === 'cover' ? '铺满去黑边' : '拉伸'} (快捷键 A)`} className={`hidden lg:inline-flex items-center gap-1 min-h-[34px] px-2 rounded-full text-[11px] transition ${aspectMode !== 'contain' ? 'bg-amber-400/20 text-amber-200' : 'text-zinc-200 hover:bg-white/15'}`}><RectangleHorizontal className="w-3.5 h-3.5" /></button>
-            <button type="button" onClick={() => togglePop('external')} aria-label="外部播放器" title="本地播放器 / 复制直链" className={`hidden sm:inline-flex ${iconBtn} ${popover === 'external' ? 'bg-white text-zinc-950' : 'text-zinc-200'}`}><ExternalLink className="w-3.5 h-3.5" /></button>
-            {typeof document !== 'undefined' && document.pictureInPictureEnabled && (
-              <button type="button" aria-label="画中画" onClick={async () => { const v = videoRef.current; if (!v) return; try { if (document.pictureInPictureElement) await document.exitPictureInPicture(); else await v.requestPictureInPicture(); } catch { /* ignore */ } }} className={`hidden sm:inline-flex text-zinc-200 ${iconBtn}`}><PictureInPicture2 className="w-3.5 h-3.5" /></button>
+            {probeData.probe.audioTracks.length > 1 && (
+              <button
+                type="button"
+                onClick={() => togglePop('audio')}
+                aria-label="切换音轨"
+                className={`hidden sm:inline-flex items-center gap-1 min-h-[34px] px-2.5 rounded-full text-[11px] transition ${popover === 'audio' ? 'bg-white text-zinc-950 font-medium' : 'text-zinc-200 hover:bg-white/15'}`}
+              >
+                <Volume2 className="w-3.5 h-3.5" />音轨
+              </button>
             )}
-            <button type="button" onClick={actions.toggleFullscreen} aria-label={stageFullscreen ? '退出全屏' : '影院全屏'} className="min-w-[38px] min-h-[38px] rounded-full flex items-center justify-center hover:bg-white/15 text-white">{stageFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}</button>
+
+            <button
+              type="button"
+              onClick={actions.toggleSubStudio}
+              aria-label="字幕轨道与样式"
+              className={`inline-flex items-center gap-1.5 min-h-[34px] px-2.5 rounded-full text-[11px] transition ${subStudioOpen ? 'bg-white text-zinc-950 font-medium' : 'text-zinc-100 hover:bg-white/15'}`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">字幕</span>
+              {hasSubtitle && !subStudioOpen && <span className="w-1.5 h-1.5 rounded-full bg-white/80" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => togglePop(popover === 'more' || popover === 'picture' || popover === 'skip' || popover === 'external' ? 'none' : 'more')}
+              aria-label="更多播放设置"
+              title="更多设置（画质、比例、搜字幕、外链、画中画）"
+              className={`relative ${iconBtn} ${popover === 'more' || popover === 'picture' || popover === 'skip' || popover === 'external' ? 'bg-white text-zinc-950' : 'text-zinc-200'}`}
+            >
+              <Settings className="w-4 h-4" />
+              {(isPictureCustom || aspectMode !== 'contain') && popover === 'none' && (
+                <span className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-white" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={actions.toggleFullscreen}
+              aria-label={stageFullscreen ? '退出全屏' : '影院全屏'}
+              className="min-w-[38px] min-h-[38px] rounded-full flex items-center justify-center hover:bg-white/15 text-white transition"
+            >
+              {stageFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+            </button>
           </div>
         </div>
       </div>
