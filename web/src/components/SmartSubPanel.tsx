@@ -1,15 +1,15 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  CalendarDays, Check, CheckSquare, Clapperboard, Edit3, Eye, Film, History,
-  Layers, Pause, Play, Plus, Radar, RefreshCw, Search, Square, Trash2, Wand2, X,
+  ArrowRight, CalendarDays, Check, CheckSquare, Clapperboard, Download, Edit3, Eye, Film,
+  History, Layers, Pause, Play, Plus, Radar, RefreshCw, Repeat, Search, Square, Trash2, Wand2, X,
 } from 'lucide-react';
 import type {
   AnalyzedRssBangumi, DiscoverCalendarDay, DiscoverCalendarItem, DiscoverCalendarResponse,
-  DiscoverItem, DiscoverResponse, EvaluatedSubscriptionCandidate, MediaSubscriptionItemRecord,
-  MediaSubscriptionRecord, ParsedRssBangumiCluster, QualityPreference, QualityProfile,
-  SubscriptionFeedItem, SubscriptionKind, TmdbMeta,
+  DiscoverItem, DiscoverResponse, EvaluatedSubscriptionCandidate, HubSearchResponse, HubSearchResult,
+  MediaSubscriptionItemRecord, MediaSubscriptionRecord, ParsedRssBangumiCluster, QualityPreference,
+  QualityProfile, SubscriptionFeedItem, SubscriptionKind, TmdbMeta,
 } from '../types';
-import { apiFetch, formatBytes, formatTimeAgo } from '../lib/api';
+import { apiFetch, formatBytes, formatTimeAgo, parseMediaTitle } from '../lib/api';
 import { EmptyState, Modal, NumberInput, SegmentedControl, Skeleton, Switch, useToast } from './ui';
 
 export interface SubDraft {
@@ -239,17 +239,23 @@ const MovieQualityTrack: React.FC<{ sub: MediaSubscriptionRecord }> = ({ sub }) 
   );
 };
 
-/** Clean 2:3 Overseerr × MUBI Vertical Poster Card — artwork breathes 100% at rest */
+/** Clean 2:3 Overseerr × MUBI Vertical Poster Card — clicking opens Instant Download Modal */
 const DiscoverPosterCard: React.FC<{
   title: string;
   subtitle: string;
   posterUrl: string;
   subbed: boolean;
+  onOpen: () => void;
   onSubscribe: () => void;
-  onSearch: () => void;
-}> = ({ title, subtitle, posterUrl, subbed, onSubscribe, onSearch }) => (
+}> = ({ title, subtitle, posterUrl, subbed, onOpen, onSubscribe }) => (
   <article className="group flex flex-col">
-    <div className="keep-dark relative aspect-[2/3] w-full overflow-hidden bg-[#111114] border border-hairline radius-theme">
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={onOpen}
+      onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpen(); } }}
+      className="keep-dark relative aspect-[2/3] w-full overflow-hidden bg-[#111114] border border-hairline radius-theme cursor-pointer text-left"
+    >
       {posterUrl ? (
         <img
           src={posterUrl}
@@ -275,25 +281,21 @@ const DiscoverPosterCard: React.FC<{
       )}
 
       {/* Desktop hover / keyboard-focus action veil */}
-      <div className="hidden sm:flex opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-200 absolute inset-0 bg-gradient-to-t from-black/85 via-black/25 to-transparent flex-col justify-end p-2.5">
+      <div className="hidden sm:flex opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-200 absolute inset-0 bg-gradient-to-t from-black/88 via-black/25 to-transparent flex-col justify-end p-2.5">
         <div className="flex items-center gap-1.5">
           <button
             type="button"
-            onClick={onSubscribe}
-            className={`flex-1 py-1.5 text-[11px] font-medium inline-flex items-center justify-center gap-1 transition radius-theme ${
-              subbed
-                ? 'bg-black/65 border border-white/25 text-white hover:bg-black/85'
-                : 'bg-white text-black hover:bg-white/90'
-            }`}
+            onClick={(e) => { e.stopPropagation(); onOpen(); }}
+            className="flex-1 py-1.5 text-[11px] font-medium inline-flex items-center justify-center gap-1 bg-white text-black hover:bg-white/90 transition radius-theme"
           >
-            {subbed ? <><Check className="w-3 h-3" />已订阅</> : <><Radar className="w-3 h-3" />订阅</>}
+            <Download className="w-3 h-3" />下载
           </button>
           <button
             type="button"
-            onClick={onSearch}
+            onClick={(e) => { e.stopPropagation(); onSubscribe(); }}
             className="flex-1 py-1.5 text-[11px] font-medium inline-flex items-center justify-center gap-1 bg-black/65 backdrop-blur-sm border border-white/20 text-white hover:bg-black/85 transition radius-theme"
           >
-            <Search className="w-3 h-3" />搜源
+            {subbed ? <><Check className="w-3 h-3" />已订</> : <><Radar className="w-3 h-3" />订阅</>}
           </button>
         </div>
       </div>
@@ -301,29 +303,475 @@ const DiscoverPosterCard: React.FC<{
 
     {/* Clean 2-line caption beneath poster */}
     <div className="mt-2.5 space-y-0.5 min-w-0">
-      <div className="text-[13px] font-medium text-ink leading-snug truncate" title={title}>
+      <button
+        type="button"
+        onClick={onOpen}
+        className="block w-full text-left text-[13px] font-medium text-ink hover:opacity-80 leading-snug truncate transition"
+        title={title}
+      >
         {title}
-      </div>
+      </button>
       <div className="text-[11px] text-ink-3 font-mono-num truncate">
         {subtitle}
       </div>
       {/* Touch-friendly minimal text links on mobile only */}
       <div className="flex sm:hidden items-center gap-3 pt-1 text-[11px]">
+        <button type="button" onClick={onOpen} className="text-ink font-medium">
+          下载
+        </button>
+        <span className="text-ink-3">·</span>
         <button
           type="button"
           onClick={onSubscribe}
-          className={subbed ? 'text-[var(--ok)] font-medium' : 'text-ink font-medium'}
+          className={subbed ? 'text-[var(--ok)] font-medium' : 'text-ink-2'}
         >
           {subbed ? '已订阅' : '订阅'}
-        </button>
-        <span className="text-ink-3">·</span>
-        <button type="button" onClick={onSearch} className="text-ink-2">
-          搜源
         </button>
       </div>
     </div>
   </article>
 );
+
+const CAM_QUICK_RE = /\b(cam|camrip|hdcam|ts|hdts|telesync|tc|telecine|scr|dvdscr|r5|枪版|抢先版)\b/i;
+
+function scoreQuickSource(item: HubSearchResult, meta: TmdbMeta): number {
+  if (!item.magnetUrl && !item.downloadUrl) return -9999;
+  let score = Math.min(item.seeders, 120);
+  if (item.seeders >= 5) score += 80;
+  else if (item.seeders === 0) score -= 120;
+  if (CAM_QUICK_RE.test(item.title)) score -= 500;
+  if (item.exceedsLimit) score -= 240;
+  if (item.resolution === '1080P') score += 120;
+  else if (item.resolution === '4K') score += 115;
+  else if (item.resolution === '720P') score += 40;
+  if (item.tags.includes('中字')) score += 75;
+  if (item.tags.includes('BLURAY') || item.tags.includes('WEB-DL') || item.tags.includes('REMUX')) score += 45;
+  if (meta.mediaType === 'movie' && /^\d{4}$/.test(meta.year || '')) {
+    const years = item.title.match(/\b(19|20)\d{2}\b/g);
+    if (years?.includes(meta.year)) score += 70;
+    else if (years && years.length > 0) score -= 140;
+  }
+  return score;
+}
+
+/** Apple TV+ × Overseerr Instant Media Detail & Direct Download Modal */
+const DiscoverMediaModal: React.FC<{
+  media: TmdbMeta | null;
+  subbed: boolean;
+  onClose: () => void;
+  onSubscribe: (meta: TmdbMeta) => void;
+  onFullSearch: (q: string, meta: TmdbMeta) => void;
+  onDownloaded?: (warning?: string) => void;
+  onGoLibrary?: () => void;
+}> = ({ media, subbed, onClose, onSubscribe, onFullSearch, onDownloaded, onGoLibrary }) => {
+  const { toast } = useToast();
+  const [loading, setLoading] = useState(false);
+  const [searchData, setSearchData] = useState<HubSearchResponse | null>(null);
+  const [loadErr, setLoadErr] = useState('');
+  const [qualityTab, setQualityTab] = useState<'ALL' | '4K' | '1080P' | 'CHS'>('ALL');
+  const [pushingIds, setPushingIds] = useState<Set<string>>(() => new Set());
+  const [pushedIds, setPushedIds] = useState<Record<string, boolean>>({});
+  const abortRef = useRef<AbortController | null>(null);
+
+  const isMovie = media?.mediaType === 'movie' && !media?.isAnime;
+  const searchCategory = media?.isAnime ? 'anime' : media?.mediaType === 'movie' ? 'movies' : 'tv';
+
+  const runQuickFetch = useCallback(async (m: TmdbMeta) => {
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    setLoading(true);
+    setLoadErr('');
+    setSearchData(null);
+    setQualityTab('ALL');
+    setPushedIds({});
+
+    const rawAlt = (m.englishTitle || m.originalTitle || '').trim();
+    const hasLatinAlt = Boolean(rawAlt) && /[a-zA-Z]{2,}/.test(rawAlt) && rawAlt.toLowerCase() !== m.title.toLowerCase();
+    const altQuery = hasLatinAlt
+      ? (m.mediaType === 'movie' && !m.isAnime && /^\d{4}$/.test(m.year || '') ? `${rawAlt} ${m.year}` : rawAlt)
+      : '';
+    const primaryQuery = m.title.trim() || rawAlt;
+    const cat = m.isAnime ? 'anime' : m.mediaType === 'movie' ? 'movies' : 'tv';
+
+    try {
+      const p = new URLSearchParams({ q: primaryQuery, category: cat, sort: 'seeders', bilingual: 'true' });
+      if (altQuery) p.set('altQuery', altQuery);
+      const res = await apiFetch<HubSearchResponse>(`/api/hub/search?${p}`, { signal: ctrl.signal, timeoutMs: 25_000 });
+      if (!ctrl.signal.aborted) setSearchData(res);
+    } catch (err) {
+      if (!ctrl.signal.aborted) setLoadErr(err instanceof Error ? err.message : '搜索片源失败');
+    } finally {
+      if (!ctrl.signal.aborted) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!media) {
+      abortRef.current?.abort();
+      setSearchData(null);
+      setLoadErr('');
+      return;
+    }
+    void runQuickFetch(media);
+    return () => { abortRef.current?.abort(); };
+  }, [media, runQuickFetch]);
+
+  const rankedResults = useMemo(() => {
+    if (!media || !searchData) return [];
+    return [...searchData.results]
+      .filter((r) => Boolean(r.magnetUrl || r.downloadUrl))
+      .sort((a, b) => scoreQuickSource(b, media) - scoreQuickSource(a, media));
+  }, [media, searchData]);
+
+  const recommended = useMemo(() => {
+    if (!media || !rankedResults.length) return null;
+    const best = rankedResults[0];
+    return scoreQuickSource(best, media) > -200 ? best : null;
+  }, [media, rankedResults]);
+
+  const filteredResults = useMemo(() => {
+    if (qualityTab === 'ALL') return rankedResults;
+    if (qualityTab === 'CHS') return rankedResults.filter((r) => r.tags.includes('中字'));
+    return rankedResults.filter((r) => r.resolution === qualityTab);
+  }, [rankedResults, qualityTab]);
+
+  const handleDownload = useCallback(async (item: HubSearchResult, bingeMode: boolean) => {
+    if (!media) return;
+    setPushingIds((p) => new Set(p).add(item.id));
+    try {
+      const tmdbPayload = media.tmdbId > 0 && (media.mediaType === 'movie' || media.mediaType === 'tv')
+        ? { tmdbCandidate: media }
+        : {};
+      const res = await apiFetch<{ ok: boolean; warning?: string }>('/api/hub/download', {
+        method: 'POST',
+        body: JSON.stringify({
+          magnetUrl: item.magnetUrl,
+          downloadUrl: item.downloadUrl,
+          title: item.title,
+          sequential: true,
+          bingeMode,
+          ...tmdbPayload,
+        }),
+      });
+      setPushedIds((p) => ({ ...p, [item.id]: true }));
+      toast.ok(
+        bingeMode ? `已按追剧模式加入影院：${media.title}` : `已加入影院边下边播：${media.title}`,
+        onGoLibrary ? { label: '前往影院', onClick: () => { onClose(); onGoLibrary(); } } : undefined
+      );
+      onDownloaded?.(res.warning);
+    } catch (err) {
+      toast.err(err instanceof Error ? err.message : '推送下载失败');
+    } finally {
+      setPushingIds((p) => { const n = new Set(p); n.delete(item.id); return n; });
+    }
+  }, [media, onClose, onDownloaded, onGoLibrary, toast]);
+
+  if (!media) return null;
+
+  const altName = (media.englishTitle || media.originalTitle || '').trim();
+  const kindLabel = media.isAnime ? '新番动漫' : media.mediaType === 'movie' ? '电影' : '剧集';
+  const has4k = rankedResults.some((r) => r.resolution === '4K');
+  const has1080 = rankedResults.some((r) => r.resolution === '1080P');
+  const hasChs = rankedResults.some((r) => r.tags.includes('中字'));
+
+  return (
+    <Modal open={Boolean(media)} onClose={onClose} maxWidth="2xl" bareHeader>
+      <div className="flex flex-col max-h-[90dvh]">
+        {/* Top Media Overview */}
+        <div className="p-5 sm:p-6 border-b border-hairline flex items-start gap-4 sm:gap-5 relative shrink-0">
+          <div className="keep-dark w-20 sm:w-24 aspect-[2/3] shrink-0 overflow-hidden bg-[#111114] border border-hairline radius-theme">
+            {media.posterUrl ? (
+              <img src={media.posterUrl} alt={media.title} className="w-full h-full object-cover" />
+            ) : (
+              <div className="w-full h-full flex items-center justify-center text-white/25"><Film className="w-6 h-6" /></div>
+            )}
+          </div>
+
+          <div className="min-w-0 flex-1 pr-8 space-y-2">
+            <div>
+              <div className="flex items-center gap-2 text-[11px] text-ink-3 font-mono-num flex-wrap">
+                <span>{kindLabel}</span>
+                {media.year && <><span>·</span><span>{media.year}</span></>}
+                {media.rating > 0 && <><span>·</span><span>★ {media.rating.toFixed(1)}</span></>}
+              </div>
+              <h2 className="font-display text-xl sm:text-2xl font-semibold tracking-tight text-ink mt-1 leading-snug">
+                {media.title}
+              </h2>
+              {altName && altName !== media.title && (
+                <div className="text-xs text-ink-3 mt-0.5 truncate">{altName}</div>
+              )}
+            </div>
+
+            {media.overview && (
+              <p className="text-xs text-ink-2 leading-relaxed line-clamp-3">{media.overview}</p>
+            )}
+
+            <div className="flex items-center gap-2 pt-1 flex-wrap">
+              <button
+                type="button"
+                onClick={() => { const m = media; onClose(); onSubscribe(m); }}
+                className="btn-ghost px-3 py-1.5 text-xs"
+              >
+                {subbed ? <><Check className="w-3.5 h-3.5 text-[var(--ok)]" />已自动订阅</> : <><Radar className="w-3.5 h-3.5" />自动追更 / 洗版</>}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const m = media;
+                  const q = altName && m.mediaType === 'movie' && !m.isAnime && m.year ? `${altName} ${m.year}` : m.title;
+                  onClose();
+                  onFullSearch(q, m);
+                }}
+                className="btn-ghost px-3 py-1.5 text-xs"
+              >
+                <Search className="w-3.5 h-3.5" />前往完整搜源
+              </button>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            aria-label="关闭"
+            onClick={onClose}
+            className="icon-btn w-8 h-8 absolute top-4 right-4"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Instant Download Section */}
+        <div className="p-5 sm:p-6 overflow-y-auto space-y-4">
+          {loading ? (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between text-xs text-ink-2">
+                <span>正在并发检索可直接下载的高清片源...</span>
+                <RefreshCw className="w-3.5 h-3.5 animate-spin text-ink-3" />
+              </div>
+              <Skeleton className="h-16 w-full" />
+              <div className="space-y-2">
+                <Skeleton className="h-12 w-full" />
+                <Skeleton className="h-12 w-full" />
+                <Skeleton className="h-12 w-full" />
+              </div>
+            </div>
+          ) : loadErr ? (
+            <div className="py-8 text-center space-y-3">
+              <div className="text-xs text-[var(--danger)]">{loadErr}</div>
+              <button type="button" onClick={() => void runQuickFetch(media)} className="btn-ghost px-4 py-1.5 text-xs">
+                <RefreshCw className="w-3.5 h-3.5" />重试搜源
+              </button>
+            </div>
+          ) : !rankedResults.length ? (
+            <div className="py-8 text-center space-y-3 border border-hairline bg-[var(--surface)] radius-theme px-6">
+              <div className="text-sm font-medium text-ink">
+                {searchData && searchData.sourcesQueried === 0
+                  ? '尚未配置搜索索引源'
+                  : '暂未找到可直接下载的高清片源'}
+              </div>
+              <p className="text-xs text-ink-3 max-w-md mx-auto leading-relaxed">
+                {searchData && searchData.sourcesQueried === 0
+                  ? '请先在「片源接入」中配置 Prowlarr 或 Torznab 索引站。'
+                  : '可能是影片尚未上映、流媒体未出，或原站片名略有差异。你可以开启自动蹲源，出清晰资源时自动下载入库。'}
+              </p>
+              <div className="flex items-center justify-center gap-2 pt-1 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => { const m = media; onClose(); onSubscribe(m); }}
+                  className="btn-primary px-4 py-2 text-xs"
+                >
+                  <Radar className="w-3.5 h-3.5" />设为自动蹲源
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { const m = media; onClose(); onFullSearch(m.title, m); }}
+                  className="btn-ghost px-4 py-2 text-xs"
+                >
+                  <Search className="w-3.5 h-3.5" />手动换词搜源
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* Hero Recommended One-Click Download Strip */}
+              {recommended && (() => {
+                const isPushing = pushingIds.has(recommended.id);
+                const isPushed = Boolean(pushedIds[recommended.id]);
+                const recMeta = [
+                  recommended.resolution || '高清',
+                  ...recommended.tags.slice(0, 2),
+                  recommended.sizeBytes > 0 ? formatBytes(recommended.sizeBytes) : '',
+                  `${recommended.seeders} 做种`,
+                  recommended.indexer,
+                ].filter(Boolean).join(' · ');
+                return (
+                  <div className="p-4 border border-hairline bg-[var(--surface)] radius-theme flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex items-center gap-2 text-[11px] text-ink-3">
+                        <span className="w-1.5 h-1.5 rounded-full bg-[var(--signal)] shrink-0" />
+                        <span className="text-ink font-medium">推荐最佳片源</span>
+                        <span className="font-mono-num truncate">{recMeta}</span>
+                      </div>
+                      <div className="text-xs text-ink-2 truncate" title={recommended.title}>
+                        {recommended.title}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      {isPushed ? (
+                        <button
+                          type="button"
+                          onClick={() => { onClose(); onGoLibrary?.(); }}
+                          className="btn-primary px-4 py-2 text-xs"
+                        >
+                          <Check className="w-3.5 h-3.5" />已加入 · 去观看 <ArrowRight className="w-3.5 h-3.5" />
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            disabled={isPushing}
+                            onClick={() => void handleDownload(recommended, false)}
+                            className="btn-primary px-4 py-2 text-xs"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            {isPushing ? '推送中...' : '一键边下边播'}
+                          </button>
+                          {!isMovie && (
+                            <button
+                              type="button"
+                              disabled={isPushing}
+                              onClick={() => void handleDownload(recommended, true)}
+                              title="仅先下前几集，保护服务器磁盘"
+                              className="btn-ghost px-3 py-2 text-xs"
+                            >
+                              <Repeat className="w-3.5 h-3.5" />追剧
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* Quality Filter Strip + Count */}
+              <div className="flex items-center justify-between gap-3 flex-wrap border-b border-hairline pb-2 text-xs">
+                <div className="flex items-center gap-4">
+                  {([
+                    ['ALL', `全部 (${rankedResults.length})`, true],
+                    ['4K', '4K', has4k],
+                    ['1080P', '1080P', has1080],
+                    ['CHS', '中字', hasChs],
+                  ] as const).filter(([, , show]) => show).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setQualityTab(id)}
+                      className={`pb-2 -mb-[9px] border-b-2 transition ${
+                        qualityTab === id
+                          ? 'border-[var(--signal)] text-ink font-medium'
+                          : 'border-transparent text-ink-3 hover:text-ink'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <span className="text-[11px] text-ink-3 font-mono-num">
+                  已查 {searchData?.sourcesQueried ?? 0} 站 · {searchCategory === 'movies' ? '电影分类' : searchCategory === 'anime' ? '动漫分类' : '剧集分类'}
+                </span>
+              </div>
+
+              {/* Direct Download Source List */}
+              <div className="divide-y divide-[var(--border)] border border-hairline bg-[var(--surface)] radius-theme">
+                {filteredResults.slice(0, 25).map((item) => {
+                  const isPushing = pushingIds.has(item.id);
+                  const isPushed = Boolean(pushedIds[item.id]);
+                  const parsed = parseMediaTitle(item.title);
+                  const specLine = [
+                    item.resolution,
+                    ...item.tags.slice(0, 3),
+                    item.sizeBytes > 0 ? formatBytes(item.sizeBytes) : '',
+                    item.indexer,
+                  ].filter(Boolean).join(' · ');
+
+                  return (
+                    <div
+                      key={item.id}
+                      className="px-3.5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-[var(--surface-2)] transition"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="text-xs font-medium text-ink truncate" title={item.title}>
+                          {parsed.title}{parsed.year ? ` (${parsed.year})` : ''}
+                        </div>
+                        <div className="text-[11px] text-ink-3 truncate" title={item.title}>
+                          {item.title}
+                        </div>
+                        <div className="flex items-center gap-2 text-[11px] text-ink-3 font-mono-num flex-wrap pt-0.5">
+                          <span>{specLine}</span>
+                          <span>·</span>
+                          <span className="inline-flex items-center gap-1">
+                            <span
+                              className="w-1.5 h-1.5 rounded-full"
+                              style={{ backgroundColor: item.seeders >= 10 ? 'var(--ok)' : item.seeders > 0 ? 'var(--warn)' : 'var(--border-strong)' }}
+                            />
+                            <span className="text-ink-2">{item.seeders}</span> 做种
+                          </span>
+                          {item.exceedsLimit && <span className="text-[var(--danger)]">超配额</span>}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {isPushed ? (
+                          <button
+                            type="button"
+                            onClick={() => { onClose(); onGoLibrary?.(); }}
+                            className="btn-ghost px-3 py-1.5 text-[11px] text-[var(--ok)]"
+                          >
+                            <Check className="w-3 h-3" />已加入 · 去观看
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              disabled={isPushing}
+                              onClick={() => void handleDownload(item, false)}
+                              className="btn-primary px-3 py-1.5 text-[11px]"
+                            >
+                              <Download className="w-3 h-3" />{isPushing ? '推送中' : '下载'}
+                            </button>
+                            {!isMovie && (
+                              <button
+                                type="button"
+                                disabled={isPushing}
+                                onClick={() => void handleDownload(item, true)}
+                                title="追剧模式（按集预载）"
+                                className="btn-ghost px-2.5 py-1.5 text-[11px]"
+                              >
+                                <Repeat className="w-3 h-3" />追剧
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {searchData && searchData.errors.length > 0 && (
+                <div className="text-[11px] text-ink-3">
+                  {searchData.errors.slice(0, 2).join(' · ')}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </Modal>
+  );
+};
 
 const CandidateList: React.FC<{ items: EvaluatedSubscriptionCandidate[] }> = ({ items }) => (
   !items.length ? (
@@ -1069,11 +1517,12 @@ export const SmartSubPanel: React.FC<{
   onReloadSubs: () => Promise<void>;
   onQuickSearch: (q: string, tmdb?: TmdbMeta) => void;
   onOpenSubEditor: (draft: SubDraft) => void;
-  onDownloaded?: () => void;
-}> = ({ mode, subs, loadingSubs, onReloadSubs, onQuickSearch, onOpenSubEditor, onDownloaded }) => {
+  onDownloaded?: (warning?: string) => void;
+  onGoLibrary?: () => void;
+}> = ({ mode, subs, loadingSubs, onReloadSubs, onQuickSearch, onOpenSubEditor, onDownloaded, onGoLibrary }) => {
   const { toast, confirm } = useToast();
 
-  // Discover state (Mon–Sun Calendar + Global Charts + Search)
+  // Discover state (Mon–Sun Calendar + Global Charts + Search + Instant Download Modal)
   const [discCat, setDiscCat] = useState<DiscoverCategory>('calendar');
   const [discQuery, setDiscQuery] = useState('');
   const [activeSearchQuery, setActiveSearchQuery] = useState('');
@@ -1081,6 +1530,7 @@ export const SmartSubPanel: React.FC<{
   const [discConfigured, setDiscConfigured] = useState(true);
   const [discSource, setDiscSource] = useState<'tmdb' | 'public'>('public');
   const [discItems, setDiscItems] = useState<DiscoverItem[]>([]);
+  const [inspectMedia, setInspectMedia] = useState<TmdbMeta | null>(null);
 
   const localTodayWeekday = useMemo(() => {
     const d = new Date().getDay();
@@ -1371,8 +1821,8 @@ export const SmartSubPanel: React.FC<{
                     subtitle={subtitle}
                     posterUrl={item.posterUrl}
                     subbed={subbed}
+                    onOpen={() => setInspectMedia(meta)}
                     onSubscribe={() => onOpenSubEditor(makeSubDraft('anime', meta))}
-                    onSearch={() => onQuickSearch(item.title, meta)}
                   />
                 );
               })}
@@ -1416,13 +1866,23 @@ export const SmartSubPanel: React.FC<{
                   subtitle={subtitle}
                   posterUrl={item.posterUrl}
                   subbed={subbed}
+                  onOpen={() => setInspectMedia(item)}
                   onSubscribe={() => onOpenSubEditor(makeSubDraft(item.isAnime ? 'anime' : item.mediaType === 'movie' ? 'movie' : 'tv', item))}
-                  onSearch={() => onQuickSearch(item.title, item)}
                 />
               );
             })}
           </div>
         )}
+
+        <DiscoverMediaModal
+          media={inspectMedia}
+          subbed={Boolean(inspectMedia && isSubscribedItem(inspectMedia.title, inspectMedia.mediaType, inspectMedia.tmdbId))}
+          onClose={() => setInspectMedia(null)}
+          onSubscribe={(m) => onOpenSubEditor(makeSubDraft(m.isAnime ? 'anime' : m.mediaType === 'movie' ? 'movie' : 'tv', m))}
+          onFullSearch={(q, m) => onQuickSearch(q, m)}
+          onDownloaded={onDownloaded}
+          onGoLibrary={onGoLibrary}
+        />
       </div>
     );
   }

@@ -316,13 +316,14 @@ export class HubService {
     this.slowIndexerUntil.set(key, Date.now() + 5 * 60_000);
   }
 
-  async search(opts: { query: string; category?: HubCategory; sort?: HubSort; bilingual?: boolean; useCache?: boolean }): Promise<HubSearchResponse> {
-    const query = opts.query.trim(), category = opts.category || 'all', sort = opts.sort || 'seeders';
+  async search(opts: { query: string; altQuery?: string; category?: HubCategory; sort?: HubSort; bilingual?: boolean; useCache?: boolean }): Promise<HubSearchResponse> {
+    const query = opts.query.trim(), explicitAlt = (opts.altQuery || '').trim(), category = opts.category || 'all', sort = opts.sort || 'seeders';
     const wantBilingual = opts.bilingual !== false;
     const s = this.db.getSettings(), limitBytes = Math.round(s.storageLimitGb * 1024 ** 3);
     const pUrl = s.prowlarrUrl.trim(), pKey = s.prowlarrApiKey.trim(), hasProwlarr = Boolean(pUrl && pKey);
     const torznabs = this.db.listTorznabIndexers().filter((i) => i.enabled);
-    const cacheKey = `${pUrl}|${torznabs.map((t) => t.id).join(',')}|${category}|${wantBilingual ? 1 : 0}|${query.toLowerCase()}`;
+    const hasExplicitAlt = Boolean(explicitAlt) && explicitAlt.toLowerCase() !== query.toLowerCase();
+    const cacheKey = `${pUrl}|${torznabs.map((t) => t.id).join(',')}|${category}|${wantBilingual ? 1 : 0}|${query.toLowerCase()}|${hasExplicitAlt ? explicitAlt.toLowerCase() : ''}`;
 
     if (opts.useCache) {
       const hit = this.searchCache.get(cacheKey);
@@ -332,10 +333,12 @@ export class HubService {
     }
 
     const startTs = Date.now();
-    // Kick off Prowlarr indexer list & TMDB bilingual lookup in parallel (never wait serially on TMDB!)
+    // Kick off Prowlarr indexer list & TMDB bilingual lookup in parallel (skip TMDB wait when caller already supplies exact altQuery!)
     const metaPromise = hasProwlarr ? this.testProwlarrConnection(pUrl, pKey, true).catch(() => null) : Promise.resolve(null);
     const bilingualPromise: Promise<HubBilingualInfo | undefined> =
-      wantBilingual && this.tmdb && s.tmdbApiKey.trim() && /[\u4e00-\u9fff]/.test(query)
+      hasExplicitAlt
+        ? Promise.resolve({ triggered: true, expandedQuery: explicitAlt, matchedTitle: query, candidates: [] })
+        : wantBilingual && this.tmdb && s.tmdbApiKey.trim() && /[\u4e00-\u9fff]/.test(query)
         ? Promise.race([
             this.tmdb.resolveBilingualSuggestions(query).then((cands): HubBilingualInfo | undefined => {
               if (!cands.length) return undefined;

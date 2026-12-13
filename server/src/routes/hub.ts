@@ -126,9 +126,10 @@ export async function registerHubRoutes(
   app.delete('/api/hub/indexers/:id', auth, byId((id) => { db.deleteTorznabIndexer(id); hub.invalidateProwlarrCache(); return { ok: true }; }));
 
   app.get('/api/hub/search', auth, async (req, reply) => {
-    const q = req.query as { q?: string; category?: string; sort?: string; bilingual?: string }, query = (q.q || '').trim();
+    const q = req.query as { q?: string; altQuery?: string; category?: string; sort?: string; bilingual?: string }, query = (q.q || '').trim();
     if (!query) return reply.code(400).send({ error: 'Bad Request', message: '请输入要搜索的片名或关键词' });
-    return hub.search({ query, category: CATS.includes(q.category as HubCategory) ? (q.category as HubCategory) : 'all', sort: SORTS.includes(q.sort as HubSort) ? (q.sort as HubSort) : 'seeders', bilingual: q.bilingual !== 'false', useCache: true });
+    const altQuery = (q.altQuery || '').trim().slice(0, 160);
+    return hub.search({ query, altQuery: altQuery || undefined, category: CATS.includes(q.category as HubCategory) ? (q.category as HubCategory) : 'all', sort: SORTS.includes(q.sort as HubSort) ? (q.sort as HubSort) : 'seeders', bilingual: q.bilingual !== 'false', useCache: true });
   });
   app.post('/api/hub/download', auth, async (req, reply) => {
     const data = parseBody(hubDownloadSchema, req.body, reply, '下载参数无效');

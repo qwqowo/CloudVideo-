@@ -189,7 +189,8 @@ export const HubPage: React.FC<HubPageProps> = ({
             void runSearch(qText, { tmdb: tmdb ?? undefined });
           }}
           onOpenSubEditor={(draft) => setSubEditor({ open: true, draft })}
-          onDownloaded={() => onDownloaded?.()}
+          onDownloaded={(w) => onDownloaded?.(w)}
+          onGoLibrary={onGoLibrary}
         />
       ) : subTab === 'search' ? (
         <div className="space-y-6">
