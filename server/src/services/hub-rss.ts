@@ -211,8 +211,10 @@ export function evaluateRssRule(item: ParsedFeedItem, rule: RssRuleSpec, precomp
 
 export class HubService {
   private prowlarrCache: { key: string; ts: number; result: ProwlarrTestResult } | null = null;
+  private searchCache = new Map<string, { ts: number; data: Omit<HubSearchResponse, 'results'> & { results: HubSearchResult[] } }>();
+  private slowIndexerUntil = new Map<string, number>();
   constructor(private db: AppDatabase, private state: MediaStateStore, private config?: AppConfig, private tmdb?: TmdbService) {}
-  invalidateProwlarrCache(): void { this.prowlarrCache = null; }
+  invalidateProwlarrCache(): void { this.prowlarrCache = null; this.searchCache.clear(); this.slowIndexerUntil.clear(); }
 
   private async fetchText(url: string, allowed: string[], extra: SafeFetchOptions, maxBytes: number, errPrefix: string): Promise<string> {
     const res = await safeFetch(url, netOpts(this.config, allowed, extra));
@@ -236,10 +238,26 @@ export class HubService {
     } catch (err) { return { ok: false, indexerCount: 0, enabledIndexers: [], error: err instanceof Error ? err.message : '无法连接 Prowlarr 服务' }; }
   }
 
-  private async searchProwlarr(baseUrl: string, apiKey: string, query: string, category: HubCategory, limitBytes: number): Promise<HubSearchResult[]> {
+  private combineSignals(timeoutMs: number, external?: AbortSignal): AbortSignal {
+    const timer = AbortSignal.timeout(timeoutMs);
+    return external ? AbortSignal.any([external, timer]) : timer;
+  }
+
+  private async searchProwlarr(
+    baseUrl: string, apiKey: string, query: string, category: HubCategory, limitBytes: number,
+    opts: { indexerId?: number; timeoutMs?: number; signal?: AbortSignal } = {}
+  ): Promise<HubSearchResult[]> {
     const params = new URLSearchParams({ query, type: 'search' });
     for (const cat of CAT_MAP[category]) params.append('categories', String(cat));
-    const txt = await this.fetchText(`${baseUrl.replace(/\/+$/, '')}/api/v1/search?${params}`, [baseUrl], { timeoutMs: 20000, headers: { 'X-Api-Key': apiKey, Accept: 'application/json' } }, MAX_XML, 'Prowlarr');
+    if (opts.indexerId !== undefined) params.append('indexerIds', String(opts.indexerId));
+    const timeoutMs = opts.timeoutMs ?? 8000;
+    const txt = await this.fetchText(
+      `${baseUrl.replace(/\/+$/, '')}/api/v1/search?${params}`,
+      [baseUrl],
+      { timeoutMs, signal: this.combineSignals(timeoutMs, opts.signal), headers: { 'X-Api-Key': apiKey, Accept: 'application/json' } },
+      MAX_XML,
+      'Prowlarr'
+    );
     const results: HubSearchResult[] = [];
     for (const item of JSON.parse(txt) as any[]) {
       const title = String(item.title || '').trim();
@@ -257,59 +275,223 @@ export class HubService {
     return results;
   }
 
-  private async searchTorznab(idx: { name: string; url: string; apiKey: string }, query: string, category: HubCategory, limitBytes: number): Promise<HubSearchResult[]> {
+  private async searchTorznab(
+    idx: { name: string; url: string; apiKey: string }, query: string, category: HubCategory, limitBytes: number,
+    opts: { timeoutMs?: number; signal?: AbortSignal } = {}
+  ): Promise<HubSearchResult[]> {
     const u = new URL(idx.url);
     u.searchParams.set('t', 'search'); u.searchParams.set('q', query);
     if (idx.apiKey) u.searchParams.set('apikey', idx.apiKey);
     if (CAT_MAP[category].length) u.searchParams.set('cat', CAT_MAP[category].join(','));
-    const txt = await this.fetchText(u.toString(), [idx.url], { timeoutMs: 18000, headers: { Accept: 'application/rss+xml, application/xml, text/xml' } }, MAX_XML, idx.name);
+    const timeoutMs = opts.timeoutMs ?? 8000;
+    const txt = await this.fetchText(
+      u.toString(),
+      [idx.url],
+      { timeoutMs, signal: this.combineSignals(timeoutMs, opts.signal), headers: { Accept: 'application/rss+xml, application/xml, text/xml' } },
+      MAX_XML,
+      idx.name
+    );
     return parseTorznabXml(txt, idx.name, limitBytes);
   }
 
-  async search(opts: { query: string; category?: HubCategory; sort?: HubSort; bilingual?: boolean }): Promise<HubSearchResponse> {
-    const query = opts.query.trim(), category = opts.category || 'all', sort = opts.sort || 'seeders';
-    const s = this.db.getSettings(), limitBytes = Math.round(s.storageLimitGb * 1024 ** 3), queries = [query];
-    let bilingual: HubBilingualInfo | undefined;
-    if (opts.bilingual !== false && this.tmdb && s.tmdbApiKey.trim() && /[\u4e00-\u9fff]/.test(query)) {
-      const cands = await this.tmdb.resolveBilingualSuggestions(query).catch(() => []);
-      if (cands.length) {
-        const alt = (cands[0].englishTitle || cands[0].originalTitle || '').trim();
-        const hasLatin = Boolean(alt) && /[a-zA-Z]{2,}/.test(alt) && alt.toLowerCase() !== query.toLowerCase();
-        if (hasLatin) queries.push(alt);
-        bilingual = { triggered: hasLatin, expandedQuery: hasLatin ? alt : '', matchedTitle: cands[0].title, candidates: cands.slice(0, 5) };
-      }
-    }
-    const tasks: Array<{ label: string; promise: Promise<HubSearchResult[]> }> = [];
-    const pUrl = s.prowlarrUrl.trim(), pKey = s.prowlarrApiKey.trim(), hasProwlarr = Boolean(pUrl && pKey);
-    const metaPromise = hasProwlarr ? this.testProwlarrConnection(pUrl, pKey, true).catch(() => null) : Promise.resolve(null);
-    if (hasProwlarr) for (const qt of queries) tasks.push({ label: qt === query ? 'Prowlarr' : `Prowlarr (${qt})`, promise: this.searchProwlarr(pUrl, pKey, qt, category, limitBytes) });
-    const torznabs = this.db.listTorznabIndexers().filter((i) => i.enabled);
-    for (const idx of torznabs) for (const qt of queries) tasks.push({ label: qt === query ? idx.name : `${idx.name} (${qt})`, promise: this.searchTorznab(idx, qt, category, limitBytes) });
-    if (!tasks.length) return { query, category, results: [], sourcesQueried: 0, indexerBreakdown: [], bilingual, errors: ['尚未配置任何搜索索引源，请先在「片源接入」中配置 Prowlarr 或 Torznab 源'], storageLimitBytes: limitBytes };
-
-    const [settled, pMeta] = await Promise.all([Promise.allSettled(tasks.map((t) => t.promise)), metaPromise]);
-    const errors: string[] = [], dedup = new Map<string, HubSearchResult>();
-    settled.forEach((o, i) => {
-      if (o.status === 'rejected') { errors.push(`${tasks[i].label}: ${o.reason instanceof Error ? o.reason.message : String(o.reason)}`); return; }
-      for (const item of o.value) {
-        const key = item.infoHash ? `hash:${item.infoHash}` : `title:${item.title.toLowerCase()}:${item.sizeBytes}`;
-        const ex = dedup.get(key), dl = Boolean(item.magnetUrl || item.downloadUrl), exDl = Boolean(ex && (ex.magnetUrl || ex.downloadUrl));
-        if (!ex || (dl && !exDl) || (dl === exDl && item.seeders > ex.seeders)) dedup.set(key, item);
-      }
-    });
-    const results = Array.from(dedup.values()).sort((a, b) =>
+  private sortResults(items: HubSearchResult[], sort: HubSort): HubSearchResult[] {
+    return [...items].sort((a, b) =>
       sort === 'date' ? b.publishTimestamp - a.publishTimestamp || b.seeders - a.seeders
         : sort === 'size_asc' ? a.sizeBytes - b.sizeBytes || b.seeders - a.seeders
           : sort === 'size_desc' ? b.sizeBytes - a.sizeBytes || b.seeders - a.seeders
             : b.seeders - a.seeders || b.publishTimestamp - a.publishTimestamp
     );
+  }
+
+  private indexerTimeoutMs(key: string, defaultMs: number): number {
+    const until = this.slowIndexerUntil.get(key) || 0;
+    return until > Date.now() ? Math.min(defaultMs, 2500) : defaultMs;
+  }
+
+  private markSlowIndexer(key: string): void {
+    if (this.slowIndexerUntil.size >= 100) {
+      const old = this.slowIndexerUntil.keys().next().value;
+      if (old) this.slowIndexerUntil.delete(old);
+    }
+    this.slowIndexerUntil.set(key, Date.now() + 5 * 60_000);
+  }
+
+  async search(opts: { query: string; category?: HubCategory; sort?: HubSort; bilingual?: boolean; useCache?: boolean }): Promise<HubSearchResponse> {
+    const query = opts.query.trim(), category = opts.category || 'all', sort = opts.sort || 'seeders';
+    const wantBilingual = opts.bilingual !== false;
+    const s = this.db.getSettings(), limitBytes = Math.round(s.storageLimitGb * 1024 ** 3);
+    const pUrl = s.prowlarrUrl.trim(), pKey = s.prowlarrApiKey.trim(), hasProwlarr = Boolean(pUrl && pKey);
+    const torznabs = this.db.listTorznabIndexers().filter((i) => i.enabled);
+    const cacheKey = `${pUrl}|${torznabs.map((t) => t.id).join(',')}|${category}|${wantBilingual ? 1 : 0}|${query.toLowerCase()}`;
+
+    if (opts.useCache) {
+      const hit = this.searchCache.get(cacheKey);
+      if (hit && Date.now() - hit.ts < 45_000) {
+        return { ...hit.data, results: this.sortResults(hit.data.results, sort).slice(0, 120) };
+      }
+    }
+
+    const startTs = Date.now();
+    // Kick off Prowlarr indexer list & TMDB bilingual lookup in parallel (never wait serially on TMDB!)
+    const metaPromise = hasProwlarr ? this.testProwlarrConnection(pUrl, pKey, true).catch(() => null) : Promise.resolve(null);
+    const bilingualPromise: Promise<HubBilingualInfo | undefined> =
+      wantBilingual && this.tmdb && s.tmdbApiKey.trim() && /[\u4e00-\u9fff]/.test(query)
+        ? Promise.race([
+            this.tmdb.resolveBilingualSuggestions(query).then((cands): HubBilingualInfo | undefined => {
+              if (!cands.length) return undefined;
+              const alt = (cands[0].englishTitle || cands[0].originalTitle || '').trim();
+              const hasLatin = Boolean(alt) && /[a-zA-Z]{2,}/.test(alt) && alt.toLowerCase() !== query.toLowerCase();
+              return { triggered: hasLatin, expandedQuery: hasLatin ? alt : '', matchedTitle: cands[0].title, candidates: cands.slice(0, 5) };
+            }).catch(() => undefined),
+            new Promise<undefined>((r) => setTimeout(() => r(undefined), 2500)),
+          ])
+        : Promise.resolve(undefined);
+
+    const pMeta = await metaPromise;
+    const pIndexers = pMeta?.ok ? pMeta.enabledIndexers.filter((i) => i.protocol.toLowerCase() !== 'usenet') : [];
+    if (!hasProwlarr && !torznabs.length) {
+      const bilingual = await bilingualPromise;
+      return { query, category, results: [], sourcesQueried: 0, indexerBreakdown: [], bilingual, errors: ['尚未配置任何搜索索引源，请先在「片源接入」中配置 Prowlarr 或 Torznab 源'], storageLimitBytes: limitBytes };
+    }
+
+    // Per-indexer parallel fan-out with individual AbortControllers & adaptive straggler cutoff
+    interface RunningTask { label: string; indexerKey: string; ctrl: AbortController; done: boolean; timedOutByGrace: boolean; promise: Promise<void> }
+    const tasks: RunningTask[] = [];
+    const errors: string[] = [];
+    const dedup = new Map<string, HubSearchResult>();
+    let bilingualSettled = false;
+    let settledCount = 0;
+    let graceTimer: NodeJS.Timeout | null = null;
+    let finishResolve!: () => void;
+    const allDone = new Promise<void>((r) => { finishResolve = r; });
+
+    const mergeItems = (items: HubSearchResult[]) => {
+      for (const item of items) {
+        const key = item.infoHash ? `hash:${item.infoHash}` : `title:${item.title.toLowerCase()}:${item.sizeBytes}`;
+        const ex = dedup.get(key), dl = Boolean(item.magnetUrl || item.downloadUrl), exDl = Boolean(ex && (ex.magnetUrl || ex.downloadUrl));
+        if (!ex || (dl && !exDl) || (dl === exDl && item.seeders > ex.seeders)) dedup.set(key, item);
+      }
+    };
+
+    const checkCompletion = () => {
+      if (!bilingualSettled) return;
+      if (settledCount >= tasks.length) {
+        if (graceTimer) { clearTimeout(graceTimer); graceTimer = null; }
+        finishResolve();
+        return;
+      }
+      // Once most indexers replied, give remaining stragglers a short grace period (never blocking 20s!)
+      const hasResultsReady = dedup.size > 0 && tasks.length >= 2 && settledCount * 2 >= tasks.length;
+      const superMajorityDone = tasks.length >= 3 && settledCount * 4 >= tasks.length * 3;
+      if (!graceTimer && (hasResultsReady || superMajorityDone)) {
+        const elapsed = Date.now() - startTs;
+        const floorMs = hasResultsReady ? 3500 : 4500;
+        const delayMs = Math.max(1200, Math.min(2000, Math.max(floorMs - elapsed, 1200)));
+        graceTimer = setTimeout(() => {
+          graceTimer = null;
+          for (const t of tasks) {
+            if (!t.done) {
+              t.timedOutByGrace = true;
+              this.markSlowIndexer(t.indexerKey);
+              errors.push(`${t.label}: 响应较慢已自动跳过`);
+              t.ctrl.abort();
+            }
+          }
+          finishResolve();
+        }, delayMs);
+      }
+    };
+
+    const spawnForQuery = (qt: string) => {
+      const isAlt = qt !== query;
+      const scriptTag = /[\u4e00-\u9fff]/.test(qt) ? 'cjk' : 'lat';
+      const launch = (label: string, indexerKey: string, run: (signal: AbortSignal, timeoutMs: number) => Promise<HubSearchResult[]>) => {
+        const ctrl = new AbortController();
+        const timeoutMs = this.indexerTimeoutMs(indexerKey, pIndexers.length > 1 || torznabs.length > 0 ? 7500 : 12000);
+        const rec: RunningTask = { label, indexerKey, ctrl, done: false, timedOutByGrace: false, promise: Promise.resolve() };
+        rec.promise = run(ctrl.signal, timeoutMs)
+          .then((items) => {
+            if (!rec.timedOutByGrace) {
+              mergeItems(items);
+              this.slowIndexerUntil.delete(indexerKey);
+            }
+          })
+          .catch((err) => {
+            if (rec.timedOutByGrace) return;
+            const msg = err instanceof Error ? err.message : String(err);
+            const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError' || /timeout|aborted/i.test(msg));
+            if (isTimeout) {
+              this.markSlowIndexer(indexerKey);
+              errors.push(`${label}: 响应超时已跳过`);
+            } else {
+              errors.push(`${label}: ${msg}`);
+            }
+          })
+          .finally(() => {
+            rec.done = true;
+            settledCount++;
+            checkCompletion();
+          });
+        tasks.push(rec);
+      };
+
+      if (hasProwlarr) {
+        if (pIndexers.length > 0) {
+          // Fan out per Prowlarr indexer so 1 slow/504 site NEVER blocks or drops fast indexers!
+          for (const idx of pIndexers) {
+            const label = isAlt ? `${idx.name} (${qt})` : idx.name;
+            const iKey = `prowlarr:${idx.id}:${scriptTag}`;
+            launch(label, iKey, (signal, timeoutMs) =>
+              this.searchProwlarr(pUrl, pKey, qt, category, limitBytes, { indexerId: idx.id, timeoutMs, signal })
+            );
+          }
+        } else {
+          const label = isAlt ? `Prowlarr (${qt})` : 'Prowlarr';
+          launch(label, `prowlarr:all:${scriptTag}`, (signal, timeoutMs) =>
+            this.searchProwlarr(pUrl, pKey, qt, category, limitBytes, { timeoutMs, signal })
+          );
+        }
+      }
+      for (const idx of torznabs) {
+        const label = isAlt ? `${idx.name} (${qt})` : idx.name;
+        const iKey = `torznab:${idx.id}:${scriptTag}`;
+        launch(label, iKey, (signal, timeoutMs) =>
+          this.searchTorznab(idx, qt, category, limitBytes, { timeoutMs, signal })
+        );
+      }
+    };
+
+    // Start primary query immediately without waiting on TMDB!
+    spawnForQuery(query);
+
+    const bilingual = await bilingualPromise;
+    if (bilingual?.triggered && bilingual.expandedQuery) {
+      spawnForQuery(bilingual.expandedQuery);
+    }
+    bilingualSettled = true;
+    checkCompletion();
+
+    await allDone;
+    if (graceTimer) clearTimeout(graceTimer);
+
+    const allItems = Array.from(dedup.values());
+    const results = this.sortResults(allItems, sort);
     const bMap = new Map<string, number>();
-    if (pMeta?.ok) for (const idx of pMeta.enabledIndexers) if (idx.protocol.toLowerCase() !== 'usenet') bMap.set(idx.name, 0);
+    for (const idx of pIndexers) bMap.set(idx.name, 0);
     for (const idx of torznabs) if (!bMap.has(idx.name)) bMap.set(idx.name, 0);
     for (const r of results) bMap.set(r.indexer, (bMap.get(r.indexer) || 0) + 1);
     const indexerBreakdown = Array.from(bMap.entries()).map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
-    const realSources = (pMeta?.ok ? pMeta.enabledIndexers.filter((i) => i.protocol.toLowerCase() !== 'usenet').length : hasProwlarr ? 1 : 0) + torznabs.length;
-    return { query, category, results: results.slice(0, 120), sourcesQueried: Math.max(realSources, indexerBreakdown.length), indexerBreakdown, bilingual, errors, storageLimitBytes: limitBytes };
+    const realSources = (pIndexers.length || (hasProwlarr ? 1 : 0)) + torznabs.length;
+    const responseBase = { query, category, sourcesQueried: Math.max(realSources, indexerBreakdown.length), indexerBreakdown, bilingual, errors, storageLimitBytes: limitBytes };
+
+    if (opts.useCache && allItems.length > 0) {
+      if (this.searchCache.size >= 80) {
+        const old = this.searchCache.keys().next().value;
+        if (old) this.searchCache.delete(old);
+      }
+      this.searchCache.set(cacheKey, { ts: Date.now(), data: { ...responseBase, results: allItems } });
+    }
+    return { ...responseBase, results: results.slice(0, 120) };
   }
 
   private async fetchTorrentPayload(downloadUrl: string): Promise<{ kind: 'magnet'; magnet: string } | { kind: 'file'; buffer: Buffer; filename: string }> {

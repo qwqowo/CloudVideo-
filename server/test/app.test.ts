@@ -1467,4 +1467,83 @@ describe('CloudVideo v2.0 Backend Integration Suite', () => {
       await new Promise<void>((resolve) => subMock.close(() => resolve()));
     }
   });
+
+  it('fans out Prowlarr per-indexer so one hanging indexer never blocks or discards fast indexers', async () => {
+    const hungSockets = new Set<http.ServerResponse>();
+    const prowlarrMock = http.createServer((req, res) => {
+      const url = new URL(req.url || '/', 'http://127.0.0.1');
+      if (url.pathname === '/api/v1/indexer') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify([
+          { id: 10, name: 'FastMikan', protocol: 'torrent', enable: true },
+          { id: 20, name: 'HungLime', protocol: 'torrent', enable: true },
+        ]));
+        return;
+      }
+      if (url.pathname === '/api/v1/search') {
+        const idxId = url.searchParams.get('indexerIds');
+        if (idxId === '20') {
+          // Simulate a 504/hanging indexer that stalls indefinitely
+          hungSockets.add(res);
+          res.on('close', () => hungSockets.delete(res));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify([
+          {
+            guid: 'mikan-fast-1',
+            title: '[LoliHouse] Fool Night / 愚者之夜 - 01 [1080p][简繁内封]',
+            indexer: 'FastMikan',
+            size: 420 * 1024 * 1024,
+            seeders: 68,
+            leechers: 5,
+            infoHash: '1234567890abcdef1234567890abcdef12345678',
+            magnetUrl: 'magnet:?xt=urn:btih:1234567890abcdef1234567890abcdef12345678',
+          },
+        ]));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => prowlarrMock.listen(0, '127.0.0.1', resolve));
+    const mockUrl = `http://127.0.0.1:${(prowlarrMock.address() as any).port}`;
+    try {
+      await ctx.app.inject({
+        method: 'PUT',
+        url: '/api/hub/prowlarr',
+        headers: { cookie: cookieHeader },
+        payload: { prowlarrUrl: mockUrl, prowlarrApiKey: 'fast-key' },
+      });
+
+      const t0 = Date.now();
+      const res1 = await ctx.app.inject({
+        method: 'GET',
+        url: `/api/hub/search?q=${encodeURIComponent('愚者之夜')}&bilingual=false`,
+        headers: { cookie: cookieHeader },
+      });
+      const elapsed1 = Date.now() - t0;
+      assert.equal(res1.statusCode, 200);
+      const body1 = res1.json();
+      assert.equal(body1.results.length, 1);
+      assert.equal(body1.results[0].indexer, 'FastMikan');
+      assert.ok(body1.errors.some((e: string) => e.includes('HungLime')), `Expected HungLime skip notice, got ${JSON.stringify(body1.errors)}`);
+      assert.ok(elapsed1 < 6000, `Expected straggler cutoff <6s, took ${elapsed1}ms`);
+
+      // Second identical search hits 45s cache instantaneously
+      const t1 = Date.now();
+      const res2 = await ctx.app.inject({
+        method: 'GET',
+        url: `/api/hub/search?q=${encodeURIComponent('愚者之夜')}&bilingual=false`,
+        headers: { cookie: cookieHeader },
+      });
+      assert.equal(res2.statusCode, 200);
+      assert.equal(res2.json().results.length, 1);
+      assert.ok(Date.now() - t1 < 200, 'Expected cached search hit <200ms');
+    } finally {
+      for (const r of hungSockets) r.destroy();
+      await new Promise<void>((resolve) => prowlarrMock.close(() => resolve()));
+    }
+  });
 });
