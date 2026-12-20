@@ -157,24 +157,19 @@ export const SubtitleStudio: React.FC<{
               })}
             </div>
 
-            {subStyle.langMode === 'en' && (
-              <div className="rounded-xl bg-white/[0.05] border border-white/[0.08] px-3 py-2 text-[11px] text-zinc-300 space-y-1.5 leading-relaxed">
-                <div>已隐藏中文字幕，专注外语听力与阅读。观影时<strong className="text-white font-medium">按住 H 键</strong>可临时偷看中文译文。</div>
-                {missingForeignInTrack && (
-                  <div className="pt-1.5 border-t border-white/[0.08] space-y-1.5">
-                    <div className="text-amber-200/90">当前轨道仅含中文，未检测到英文行：</div>
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      {altEnglishTrack && (
-                        <button type="button" onClick={() => onSelectSub(altEnglishTrack.id)} className="px-2.5 py-1 rounded-lg bg-white text-zinc-950 font-medium text-[11px] hover:bg-zinc-200 transition">
-                          切至「{altEnglishTrack.title.slice(0, 14)}」
-                        </button>
-                      )}
-                      <button type="button" onClick={() => onOpenOnlineSearch('en')} className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[11px] transition">
-                        在线搜英文字幕
-                      </button>
-                    </div>
-                  </div>
-                )}
+            {missingForeignInTrack && (
+              <div className="flex items-center justify-between gap-2 text-[11px] text-amber-200/90 pt-0.5">
+                <span className="truncate">当前轨道未含英文字幕</span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {altEnglishTrack && (
+                    <button type="button" onClick={() => onSelectSub(altEnglishTrack.id)} className="px-2 py-0.5 rounded-lg bg-white text-zinc-950 font-medium hover:bg-zinc-200 transition">
+                      切英文轨
+                    </button>
+                  )}
+                  <button type="button" onClick={() => onOpenOnlineSearch('en')} className="px-2 py-0.5 rounded-lg bg-white/10 hover:bg-white/20 text-white transition">
+                    搜英文字幕
+                  </button>
+                </div>
               </div>
             )}
 
