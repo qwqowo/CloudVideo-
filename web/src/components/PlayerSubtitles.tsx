@@ -64,7 +64,11 @@ export const SubtitleOverlay: React.FC<{
     if (!items.length) return null;
     return (
       <div className={`inline-flex flex-col items-center gap-0.5 max-w-[92%] text-center leading-snug tracking-wide ${hasBg ? 'px-4 py-1.5 rounded-2xl backdrop-blur-md shadow-lg' : ''}`}
-        style={{ backgroundColor: hasBg ? `rgba(7,7,9,${(subStyle.bgOpacity / 100).toFixed(2)})` : 'transparent', textShadow: shadow }}>
+        style={{
+          backgroundColor: hasBg ? `rgba(7,7,9,${(subStyle.bgOpacity / 100).toFixed(2)})` : 'transparent',
+          textShadow: shadow,
+          ...(stageFullscreen && !hasBg ? { backdropFilter: 'brightness(1.0001)' } : {}),
+        }}>
         {items.map((it, i) => (
           <div
             key={`${i}-${it.text}`}
@@ -82,20 +86,36 @@ export const SubtitleOverlay: React.FC<{
     );
   };
 
+  const subZ = stageFullscreen ? 'z-[2147483640]' : 'z-20';
+
   return (
     <>
-      {topCues.length > 0 && <div className="pointer-events-none absolute inset-x-4 z-20 flex justify-center transition-transform duration-200 will-change-transform" style={{ top: '1rem', transform: hudVisible ? 'translateY(52px)' : 'translateY(0)' }}>{renderGroup(topCues)}</div>}
-      {bottomCues.length > 0 && <div className="pointer-events-none absolute inset-x-4 z-20 flex justify-center transition-transform duration-200 will-change-transform" style={{ bottom: `${subStyle.bottomPct}%`, transform: hudVisible ? 'translateY(-56px)' : 'translateY(0)' }}>{renderGroup(bottomCues)}</div>}
+      {topCues.length > 0 && (
+        <div
+          className={`pointer-events-none absolute inset-x-4 ${subZ} flex justify-center transition-transform duration-200 will-change-transform`}
+          style={{ top: '1rem', transform: `translate3d(0, ${hudVisible ? '52px' : '0px'}, 0)`, backfaceVisibility: 'hidden' }}
+        >
+          {renderGroup(topCues)}
+        </div>
+      )}
+      {bottomCues.length > 0 && (
+        <div
+          className={`pointer-events-none absolute inset-x-4 ${subZ} flex justify-center transition-transform duration-200 will-change-transform`}
+          style={{ bottom: `${subStyle.bottomPct}%`, transform: `translate3d(0, ${hudVisible ? '-56px' : '0px'}, 0)`, backfaceVisibility: 'hidden' }}
+        >
+          {renderGroup(bottomCues)}
+        </div>
+      )}
     </>
   );
 };
 
 export const SubtitleStudio: React.FC<{
   open: boolean; subtitles: SubtitleTrack[]; selectedSubId: string; uploadingSub: boolean; subStyle: SubStylePrefs; subOffsetSec: number;
-  cueIndex: CueIndex;
+  cueIndex: CueIndex; stageFullscreen?: boolean;
   onSelectSub: (id: string) => void; onUploadFile: (file: File) => void; onOpenOnlineSearch: (lang?: 'zh' | 'en' | 'all') => void;
   onUpdateStyle: (patch: Partial<SubStylePrefs>) => void; onOffsetChange: (fn: (cur: number) => number) => void; onClose: () => void;
-}> = ({ open, subtitles, selectedSubId, uploadingSub, subStyle, subOffsetSec, cueIndex, onSelectSub, onUploadFile, onOpenOnlineSearch, onUpdateStyle, onOffsetChange, onClose }) => {
+}> = ({ open, subtitles, selectedSubId, uploadingSub, subStyle, subOffsetSec, cueIndex, stageFullscreen = false, onSelectSub, onUploadFile, onOpenOnlineSearch, onUpdateStyle, onOffsetChange, onClose }) => {
   const fileRef = useRef<HTMLInputElement | null>(null);
   if (!open) return null;
   const preview = resolveBilingualLines(['实时字幕效果预览', 'Live Subtitle Preview'], subStyle, { trackIsBilingual: true });
@@ -107,7 +127,8 @@ export const SubtitleStudio: React.FC<{
 
   return (
     <div onClick={stop} onDoubleClick={stop} onTouchStart={stop} onTouchMove={stop} onTouchEnd={stop}
-      className="keep-dark absolute top-14 right-3 z-40 w-[332px] max-w-[calc(100%-24px)] max-h-[calc(100%-108px)] overflow-y-auto rounded-2xl bg-[#111114]/95 backdrop-blur-xl p-4 space-y-3 text-xs text-white shadow-2xl border border-white/12">
+      style={{ transform: 'translateZ(0)', backfaceVisibility: 'hidden' }}
+      className={`keep-dark absolute top-14 right-3 ${stageFullscreen ? 'z-[2147483647]' : 'z-40'} w-[332px] max-w-[calc(100%-24px)] max-h-[calc(100%-108px)] overflow-y-auto rounded-2xl bg-[#111114]/95 backdrop-blur-xl p-4 space-y-3 text-xs text-white shadow-2xl border border-white/12`}>
       <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/[0.08]">
         <span className="font-semibold text-white flex items-center gap-1.5"><SlidersHorizontal className="w-3.5 h-3.5 text-zinc-300" />字幕轨道与样式</span>
         <div className="flex items-center gap-1.5">

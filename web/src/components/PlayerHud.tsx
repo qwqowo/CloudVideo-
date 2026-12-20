@@ -292,11 +292,16 @@ export const PlayerHud: React.FC<PlayerHudProps> = ({
   const togglePop = (p: HudPopover) => setPopover((c) => (c === p ? 'none' : p));
   const commitDrag = () => { const t = dragRef.current; if (t !== null) { dragRef.current = null; setDragSec(null); actions.seekTo(t); } };
 
+  const hudZ = stageFullscreen ? 'z-[2147483645]' : 'z-30';
+  const popZ = stageFullscreen ? 'z-[2147483647]' : 'z-40';
+  const midZ = stageFullscreen ? 'z-[2147483642]' : 'z-20';
+
   return (
     <>
       {/* Top HUD */}
       <div onClick={stop} onDoubleClick={stop} onTouchStart={stop} onTouchMove={stop} onTouchEnd={stop}
-        className={`absolute inset-x-0 top-0 z-30 bg-gradient-to-b from-black/85 via-black/45 to-transparent px-3.5 sm:px-5 pt-3 pb-10 flex items-center justify-between gap-2 transition-opacity duration-200 ${showChrome ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}>
+        style={{ transform: 'translateZ(0)', backfaceVisibility: 'hidden' }}
+        className={`absolute inset-x-0 top-0 ${hudZ} bg-gradient-to-b from-black/80 via-black/45 to-transparent px-3.5 sm:px-5 pt-3 pb-10 flex items-center justify-between gap-2 transition-opacity duration-200 will-change-[opacity] ${showChrome ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}>
         <div className="flex items-center gap-2.5 min-w-0">
           <button type="button" onClick={actions.back} aria-label="返回影院" className="inline-flex items-center gap-1.5 min-h-[38px] px-3 rounded-full bg-black/50 hover:bg-white/15 border border-white/10 text-xs text-zinc-100 backdrop-blur-md transition shrink-0">
             <ArrowLeft className="w-3.5 h-3.5" /><span className="hidden sm:inline">返回</span>
@@ -331,7 +336,7 @@ export const PlayerHud: React.FC<PlayerHudProps> = ({
       </div>
 
       {popover === 'shortcuts' && (
-        <div onClick={stop} onTouchStart={stop} className="absolute top-14 right-3.5 z-40 w-72 cinema-glass rounded-2xl p-4 text-xs text-zinc-200 space-y-2.5 shadow-2xl">
+        <div onClick={stop} onTouchStart={stop} className={`absolute top-14 right-3.5 ${popZ} w-72 cinema-glass rounded-2xl p-4 text-xs text-zinc-200 space-y-2.5 shadow-2xl`}>
           <div className="flex items-center justify-between text-white font-medium"><span>快捷键 & 触屏手势</span><button type="button" aria-label="关闭" onClick={() => setPopover('none')} className="p-1 text-zinc-400 hover:text-white"><X className="w-3.5 h-3.5" /></button></div>
           <div className="grid grid-cols-2 gap-1.5 text-[11px]">
             {[
@@ -349,18 +354,18 @@ export const PlayerHud: React.FC<PlayerHudProps> = ({
         </div>
       )}
 
-      {longPress2x && <div className="pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 z-30 px-4 py-1.5 rounded-full bg-black/80 border border-amber-400/35 backdrop-blur-md text-xs font-medium text-white flex items-center gap-1.5 shadow-xl"><span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />2.0x 倍速快进中 »</div>}
-      {gestureHud && !longPress2x && <div className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-30 px-5 py-2.5 rounded-full bg-black/80 border border-white/15 backdrop-blur-md text-sm font-medium text-white tabular-nums shadow-2xl">{gestureHud}</div>}
-      {isBuffering && isPlaying && <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center"><div className="w-12 h-12 rounded-full bg-black/65 backdrop-blur-md border border-white/15 flex items-center justify-center"><Loader2 className="w-6 h-6 text-white animate-spin" /></div></div>}
+      {longPress2x && <div className={`pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 ${hudZ} px-4 py-1.5 rounded-full bg-black/80 border border-amber-400/35 backdrop-blur-md text-xs font-medium text-white flex items-center gap-1.5 shadow-xl`}><span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />2.0x 倍速快进中 »</div>}
+      {gestureHud && !longPress2x && <div className={`pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 ${hudZ} px-5 py-2.5 rounded-full bg-black/80 border border-white/15 backdrop-blur-md text-sm font-medium text-white tabular-nums shadow-2xl`}>{gestureHud}</div>}
+      {isBuffering && isPlaying && <div className={`pointer-events-none absolute inset-0 ${midZ} flex items-center justify-center`}><div className="w-12 h-12 rounded-full bg-black/65 backdrop-blur-md border border-white/15 flex items-center justify-center"><Loader2 className="w-6 h-6 text-white animate-spin" /></div></div>}
       {!isPlaying && !isBuffering && !gestureHud && (
-        <button type="button" aria-label="播放" onClick={(e) => { e.stopPropagation(); actions.togglePlay(); }} className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-20 w-16 h-16 rounded-full bg-white/15 hover:bg-white/25 border border-white/25 backdrop-blur-md text-white flex items-center justify-center shadow-2xl transition active:scale-95">
+        <button type="button" aria-label="播放" onClick={(e) => { e.stopPropagation(); actions.togglePlay(); }} className={`absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 ${midZ} w-16 h-16 rounded-full bg-white/15 hover:bg-white/25 border border-white/25 backdrop-blur-md text-white flex items-center justify-center shadow-2xl transition active:scale-95`}>
           <Play className="w-7 h-7 fill-current ml-0.5" />
         </button>
       )}
 
       {/* Next Episode Floating Card */}
       {showNext && nextEpisode && (
-        <div onClick={stop} onTouchStart={stop} className="absolute bottom-24 right-4 z-30 cinema-glass rounded-2xl p-4 w-72 max-w-[calc(100%-32px)] space-y-3 shadow-2xl border border-white/15 overflow-hidden">
+        <div onClick={stop} onTouchStart={stop} className={`absolute bottom-24 right-4 ${hudZ} cinema-glass rounded-2xl p-4 w-72 max-w-[calc(100%-32px)] space-y-3 shadow-2xl border border-white/15 overflow-hidden`}>
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
               <div className="text-[11px] text-amber-300 font-medium tabular-nums">{countdown !== null ? `${countdown}s 后自动连播下一集` : '下一集已就绪 · 追剧连播'}</div>
@@ -378,7 +383,8 @@ export const PlayerHud: React.FC<PlayerHudProps> = ({
 
       {/* Bottom HUD */}
       <div onClick={stop} onDoubleClick={stop} onTouchStart={stop} onTouchMove={stop} onTouchEnd={stop}
-        className={`absolute inset-x-0 bottom-0 z-30 bg-gradient-to-t from-black/92 via-black/60 to-transparent pt-10 pb-3 px-3.5 sm:px-5 transition-opacity duration-200 ${showChrome ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}>
+        style={{ transform: 'translateZ(0)', backfaceVisibility: 'hidden' }}
+        className={`absolute inset-x-0 bottom-0 ${hudZ} bg-gradient-to-t from-black/90 via-black/55 to-transparent pt-10 pb-3 px-3.5 sm:px-5 transition-opacity duration-200 will-change-[opacity] ${showChrome ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}>
 
         {/* Unified More Settings Popover (keeps the play bar ultra-clean) */}
         {popover === 'more' && (

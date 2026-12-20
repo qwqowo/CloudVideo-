@@ -15,6 +15,66 @@ import { Badge, Skeleton, useToast } from '../components/ui';
 
 const sortVideos = (files: TorrentFileItem[]) => [...files].filter((f) => f.isVideo).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
 
+type FullscreenDocument = Document & {
+  webkitFullscreenElement?: Element | null;
+  mozFullScreenElement?: Element | null;
+  msFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void> | void;
+  mozCancelFullScreen?: () => Promise<void> | void;
+  msExitFullscreen?: () => Promise<void> | void;
+};
+
+type FullscreenEl = HTMLElement & {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+  mozRequestFullScreen?: () => Promise<void> | void;
+  msRequestFullscreen?: () => Promise<void> | void;
+};
+
+const getFullscreenElement = (): Element | null => {
+  const d = document as FullscreenDocument;
+  return d.fullscreenElement || d.webkitFullscreenElement || d.mozFullScreenElement || d.msFullscreenElement || null;
+};
+
+const exitAnyFullscreen = (): void => {
+  const d = document as FullscreenDocument;
+  const fn = d.exitFullscreen || d.webkitExitFullscreen || d.mozCancelFullScreen || d.msExitFullscreen;
+  if (fn) {
+    try {
+      const res = fn.call(d);
+      if (res && typeof (res as Promise<void>).catch === 'function') (res as Promise<void>).catch(() => {});
+    } catch { /* ignore */ }
+  }
+};
+
+// Scoped fullscreen CSS keeps the stage locked to 100% viewport and prevents
+// Windows Edge/Chrome DirectComposition hardware overlays from occluding subtitles/HUD.
+const STAGE_FULLSCREEN_CSS = `
+.cv-player-stage:fullscreen,
+.cv-player-stage:-webkit-full-screen,
+.cv-player-stage:-moz-full-screen {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  max-width: none !important;
+  max-height: none !important;
+  margin: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background-color: #010101 !important;
+  isolation: isolate !important;
+}
+.cv-player-stage:fullscreen > video,
+.cv-player-stage:-webkit-full-screen > video,
+.cv-player-stage:-moz-full-screen > video {
+  position: relative !important;
+  z-index: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  max-height: 100% !important;
+}
+`;
+
 export const PlayerPage: React.FC<PlayerPageProps> = ({ torrentHash, fileIndex, torrentName, onBack, onSelectEpisode, onDataChanged }) => {
   const { toast, confirm } = useToast();
   const stageRef = useRef<HTMLDivElement | null>(null), videoRef = useRef<HTMLVideoElement | null>(null);
@@ -22,6 +82,7 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({ torrentHash, fileIndex, 
   const loadGenRef = useRef(0), resumeDoneRef = useRef(false), lastReportRef = useRef(0), lastSecRef = useRef(0);
   const prefsRef = useRef({ volume: 1, muted: false, rate: 1 });
   const timersRef = useRef({ ctrl: 0, click: 0, hud: 0, remux: 0, long: 0 });
+  const lastMouseRef = useRef<{ x: number; y: number } | null>(null);
   const pendingRemuxRef = useRef<number | null>(null), pendingDirectSeekRef = useRef<number | null>(null);
   const touchRef = useRef({ sx: 0, sy: 0, st: 0, base: 0, swiping: false, delta: 0, long: false, prevRate: 1, tapAt: 0, tapZone: '' });
   const activeEpRef = useRef<{ hash: string; idx: number; probe: ProbeResponse } | null>(null);
@@ -64,8 +125,15 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({ torrentHash, fileIndex, 
   const showControls = useCallback(() => {
     setUi((u) => (u.chrome ? u : { ...u, chrome: true }));
     if (timersRef.current.ctrl) window.clearTimeout(timersRef.current.ctrl);
-    timersRef.current.ctrl = window.setTimeout(() => setUi((u) => (u.chrome ? { ...u, chrome: false } : u)), 2800);
+    timersRef.current.ctrl = window.setTimeout(() => setUi((u) => (u.chrome ? { ...u, chrome: false } : u)), 3000);
   }, []);
+
+  const onStagePointerMove = useCallback((e: { clientX: number; clientY: number }) => {
+    const prev = lastMouseRef.current;
+    if (prev && Math.abs(e.clientX - prev.x) < 1 && Math.abs(e.clientY - prev.y) < 1) return;
+    lastMouseRef.current = { x: e.clientX, y: e.clientY };
+    showControls();
+  }, [showControls]);
 
   const getCurrentSec = useCallback((): number => {
     const v = videoRef.current, { mode: m, remuxOffset: off } = playPosRef.current, ep = activeEpRef.current;
@@ -191,26 +259,58 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({ torrentHash, fileIndex, 
   }, [activeSub]);
 
   useEffect(() => {
-    if (!ui.nativeFs || !activeSub || !cueIndex.cues.length) { setNativeBlobUrl(''); return; }
+    if (!activeSub || !cueIndex.cues.length) { setNativeBlobUrl(''); return; }
     let url = '';
     const t = window.setTimeout(() => {
       url = URL.createObjectURL(new Blob([buildStyledNativeVtt(cueIndex, subStyle, sub.offset)], { type: 'text/vtt;charset=utf-8' }));
       setNativeBlobUrl(url); setSubTrackRev((r) => r + 1);
-    }, 100);
+    }, 120);
     return () => { window.clearTimeout(t); if (url) URL.revokeObjectURL(url); };
-  }, [ui.nativeFs, activeSub, cueIndex, subStyle, sub.offset]);
+  }, [activeSub, cueIndex, subStyle, sub.offset]);
 
   const trackSrc = nativeBlobUrl || fallbackSubUrl;
   const useNativeTrack = ui.nativeFs || Boolean(fallbackSubUrl);
+  const hasProbe = Boolean(probeData);
 
   useEffect(() => {
-    const syncFs = () => setUi((u) => ({ ...u, stageFs: Boolean(document.fullscreenElement && document.fullscreenElement === stageRef.current), nativeFs: Boolean(document.fullscreenElement && document.fullscreenElement === videoRef.current) }));
-    const v = videoRef.current, onIn = () => setUi((u) => ({ ...u, nativeFs: true })), onOut = () => setUi((u) => ({ ...u, nativeFs: false }));
-    document.addEventListener('fullscreenchange', syncFs);
+    const syncFs = () => {
+      const fsEl = getFullscreenElement();
+      const stageFs = Boolean(fsEl && stageRef.current && (fsEl === stageRef.current || stageRef.current.contains(fsEl) && fsEl !== videoRef.current));
+      const nativeFs = Boolean(fsEl && fsEl === videoRef.current);
+      lastMouseRef.current = null;
+      setUi((u) => (u.stageFs === stageFs && u.nativeFs === nativeFs ? u : { ...u, stageFs, nativeFs }));
+      showControls();
+    };
+    const v = videoRef.current;
+    const onIn = () => setUi((u) => ({ ...u, nativeFs: true }));
+    const onOut = () => { setUi((u) => ({ ...u, nativeFs: false })); showControls(); };
+    const fsEvents = ['fullscreenchange', 'webkitfullscreenchange', 'mozfullscreenchange', 'MSFullscreenChange'] as const;
+    fsEvents.forEach((ev) => document.addEventListener(ev, syncFs));
     v?.addEventListener('webkitbeginfullscreen', onIn as EventListener);
     v?.addEventListener('webkitendfullscreen', onOut as EventListener);
-    return () => { document.removeEventListener('fullscreenchange', syncFs); v?.removeEventListener('webkitbeginfullscreen', onIn as EventListener); v?.removeEventListener('webkitendfullscreen', onOut as EventListener); };
-  }, [probeData]);
+    syncFs();
+    return () => {
+      fsEvents.forEach((ev) => document.removeEventListener(ev, syncFs));
+      v?.removeEventListener('webkitbeginfullscreen', onIn as EventListener);
+      v?.removeEventListener('webkitendfullscreen', onOut as EventListener);
+    };
+  }, [hasProbe, showControls]);
+
+  // Document-level mouse/pointer wake in fullscreen so moving the mouse anywhere
+  // (including over edges, cursor-none states, or video layers) always reveals HUD.
+  useEffect(() => {
+    if (!ui.stageFs) return;
+    const onMove = (e: MouseEvent | PointerEvent) => onStagePointerMove(e);
+    const onDown = () => showControls();
+    window.addEventListener('mousemove', onMove, { passive: true, capture: true });
+    window.addEventListener('pointermove', onMove, { passive: true, capture: true });
+    window.addEventListener('pointerdown', onDown, { passive: true, capture: true });
+    return () => {
+      window.removeEventListener('mousemove', onMove, true);
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerdown', onDown, true);
+    };
+  }, [ui.stageFs, onStagePointerMove, showControls]);
 
   useEffect(() => {
     const v = videoRef.current;
@@ -232,10 +332,35 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({ torrentHash, fileIndex, 
     });
   }, [flashHud]);
   const toggleFullscreen = useCallback(() => {
-    if (document.fullscreenElement) void document.exitFullscreen();
-    else if (stageRef.current?.requestFullscreen) void stageRef.current.requestFullscreen();
-    else { const v = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null; if (v?.webkitEnterFullscreen) v.webkitEnterFullscreen(); else void v?.requestFullscreen?.(); }
-  }, []);
+    if (getFullscreenElement()) {
+      exitAnyFullscreen();
+      showControls();
+      return;
+    }
+    const stage = stageRef.current as FullscreenEl | null;
+    const v = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
+    const fallbackVideoFs = () => {
+      if (v?.webkitEnterFullscreen) {
+        try { v.webkitEnterFullscreen(); } catch { /* ignore */ }
+      } else if (v?.requestFullscreen) {
+        void v.requestFullscreen().catch(() => {});
+      }
+    };
+    const stageReq = stage?.requestFullscreen || stage?.webkitRequestFullscreen || stage?.mozRequestFullScreen || stage?.msRequestFullscreen;
+    if (stage && stageReq) {
+      try {
+        const res = stageReq.call(stage);
+        if (res && typeof (res as Promise<void>).catch === 'function') {
+          (res as Promise<void>).catch(() => fallbackVideoFs());
+        }
+      } catch {
+        fallbackVideoFs();
+      }
+    } else {
+      fallbackVideoFs();
+    }
+    showControls();
+  }, [showControls]);
   const togglePlay = useCallback(() => { const v = videoRef.current; if (!v) return; if (v.paused) void v.play(); else v.pause(); showControls(); }, [showControls]);
   const seekTo = useCallback((sec: number) => {
     const c = Math.max(0, sec), v = videoRef.current;
@@ -415,7 +540,7 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({ torrentHash, fileIndex, 
     selectAudio: (idx: number, sec: number) => { setAudioTrack(idx); switchMode('remux', sec); },
     toggleSubStudio: () => { setSub((s) => ({ ...s, studioOpen: !s.studioOpen })); showControls(); },
     cycleSubLang,
-    openOnlineSub: (lang?: 'zh' | 'en' | 'all') => { if (document.fullscreenElement) void document.exitFullscreen(); setSub((s) => ({ ...s, studioOpen: false, onlineOpen: true, onlineLang: lang ?? (subStyle.langMode === 'en' ? 'en' : 'zh') })); },
+    openOnlineSub: (lang?: 'zh' | 'en' | 'all') => { if (getFullscreenElement()) exitAnyFullscreen(); setSub((s) => ({ ...s, studioOpen: false, onlineOpen: true, onlineLang: lang ?? (subStyle.langMode === 'en' ? 'en' : 'zh') })); },
     toggleEpisodes: () => setUi((u) => ({ ...u, drawer: !u.drawer })),
     markWatchedNext: () => void handleMarkWatched(true, true),
     keepChrome: (hold: boolean) => setUi((u) => (u.hold === hold ? u : { ...u, hold })),
@@ -435,6 +560,7 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({ torrentHash, fileIndex, 
 
   return (
     <div className="min-h-dvh bg-[#070709] text-zinc-100">
+      <style>{STAGE_FULLSCREEN_CSS}</style>
       {nativeCss && <style>{nativeCss}</style>}
       <div className="max-w-[1460px] mx-auto px-3 sm:px-6 py-3 sm:py-5 space-y-4">
         {loading ? (
@@ -447,10 +573,10 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({ torrentHash, fileIndex, 
         ) : probeData && (
           <div className={`grid grid-cols-1 gap-5 ${showSidebar ? 'xl:grid-cols-4' : ''}`}>
             <div className={`${showSidebar ? 'xl:col-span-3' : ''} space-y-4`}>
-              <div ref={stageRef} onMouseMove={showControls} onMouseLeave={() => { if (ui.playing && !sub.studioOpen && !ui.hold) setUi((u) => (u.chrome ? { ...u, chrome: false } : u)); }}
+              <div ref={stageRef} onMouseMove={onStagePointerMove} onPointerMove={onStagePointerMove} onMouseLeave={() => { if (!ui.stageFs && ui.playing && !sub.studioOpen && !ui.hold) setUi((u) => (u.chrome ? { ...u, chrome: false } : u)); }}
                 onTouchStart={(e) => onTouch('start', e)} onTouchMove={(e) => onTouch('move', e)} onTouchEnd={(e) => onTouch('end', e)}
-                className={`overflow-hidden bg-black relative select-none ${ui.stageFs ? `w-screen h-screen flex flex-col justify-center ${hudVisible ? '' : 'cursor-none'}` : 'rounded-3xl border border-white/[0.08] shadow-[0_32px_90px_-24px_rgba(0,0,0,0.96)]'}`}>
-                <video ref={videoRef} src={streamSrc} autoPlay playsInline crossOrigin="anonymous"
+                className={`cv-player-stage overflow-hidden relative select-none ${ui.stageFs ? `fixed inset-0 w-full h-full bg-[#010101] flex flex-col justify-center ${hudVisible ? '' : 'cursor-none'}` : 'bg-black rounded-3xl border border-white/[0.08] shadow-[0_32px_90px_-24px_rgba(0,0,0,0.96)]'}`}>
+                <video ref={videoRef} src={streamSrc} autoPlay playsInline controls={ui.nativeFs} crossOrigin="anonymous"
                   onClick={() => { if (timersRef.current.click) { window.clearTimeout(timersRef.current.click); timersRef.current.click = 0; return; } timersRef.current.click = window.setTimeout(() => { timersRef.current.click = 0; togglePlay(); }, 200); }}
                   onDoubleClick={() => { if (timersRef.current.click) { window.clearTimeout(timersRef.current.click); timersRef.current.click = 0; } toggleFullscreen(); }}
                   onLoadedMetadata={(e) => {
@@ -469,11 +595,11 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({ torrentHash, fileIndex, 
                   onEnded={() => void reportProgress(probeData.probe.durationSec || videoRef.current?.duration || getCurrentSec(), true)}
                   onError={() => { if (mode === 'direct') setDirectError(true); }}
                   style={videoFilterCss ? { filter: videoFilterCss } : undefined}
-                  className={`cloudvideo-player w-full bg-black ${ui.stageFs ? 'h-full' : 'aspect-video'} ${aspectMode === 'cover' ? 'object-cover' : aspectMode === 'fill' ? 'object-fill' : 'object-contain'}`}>
+                  className={`cloudvideo-player relative z-0 w-full bg-black ${ui.stageFs ? 'h-full min-h-0' : 'aspect-video'} ${aspectMode === 'cover' ? 'object-cover' : aspectMode === 'fill' ? 'object-fill' : 'object-contain'}`}>
                   {activeSub && trackSrc && <track key={`${activeSub.id}-${subTrackRev}`} kind="subtitles" src={trackSrc} label={activeSub.title} default={useNativeTrack} />}
                 </video>
                 <SubtitleOverlay videoRef={videoRef} streamSrc={streamSrc} mode={mode} remuxOffset={remuxOffset} cueIndex={cueIndex} subOffsetSec={sub.offset} subStyle={subStyle} stageFullscreen={ui.stageFs} nativeVideoFullscreen={ui.nativeFs} hudVisible={hudVisible} enabled={Boolean(activeSub)} peekZh={peekZh} />
-                <SubtitleStudio open={sub.studioOpen} subtitles={probeData.probe.subtitles} selectedSubId={sub.id} uploadingSub={sub.uploading} subStyle={subStyle} subOffsetSec={sub.offset} cueIndex={cueIndex}
+                <SubtitleStudio open={sub.studioOpen} subtitles={probeData.probe.subtitles} selectedSubId={sub.id} uploadingSub={sub.uploading} subStyle={subStyle} subOffsetSec={sub.offset} cueIndex={cueIndex} stageFullscreen={ui.stageFs}
                   onSelectSub={(id) => setSub((s) => ({ ...s, id, offset: 0 }))} onUploadFile={(f) => void handleSubtitleUpload(f)} onOpenOnlineSearch={hudActions.openOnlineSub}
                   onUpdateStyle={updateSubStyle} onOffsetChange={(fn) => setSub((s) => ({ ...s, offset: fn(s.offset) }))} onClose={() => setSub((s) => ({ ...s, studioOpen: false }))} />
                 <PlayerHud videoRef={videoRef} streamSrc={streamSrc} probeData={probeData} displayTitle={displayTitle} mode={mode} remuxOffset={remuxOffset} audioTrack={audioTrack} playbackRate={playbackRate} aspectMode={aspectMode}
