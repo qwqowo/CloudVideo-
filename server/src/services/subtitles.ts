@@ -183,11 +183,12 @@ export class OnlineSubtitleService {
     } catch { return false; }
   }
 
-  private async searchShooter(filePath: string, fileName: string, lang: 'zh' | 'all'): Promise<OnlineSubtitleResult[]> {
+  private async searchShooter(filePath: string, fileName: string, lang: 'zh' | 'en' | 'all'): Promise<OnlineSubtitleResult[]> {
     const hash = await computeShooterFileHash(filePath);
     if (!hash) return [];
     const seen = new Set<string>(), results: OnlineSubtitleResult[] = [], url = this.ep('SHOOTER_API_URL', 'https://www.shooter.cn/api/subapi.php');
-    for (const l of lang === 'all' ? ['chn', 'eng'] : ['chn']) {
+    const langs = lang === 'all' ? ['chn', 'eng'] : lang === 'en' ? ['eng'] : ['chn'];
+    for (const l of langs) {
       const res = await safeFetch(url, this.fetchOpts({
         method: 'POST', timeoutMs: 8000, headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'SPlayer Build 1543' },
         body: new URLSearchParams({ filehash: hash, pathinfo: fileName, format: 'json', lang: l }),
@@ -238,10 +239,11 @@ export class OnlineSubtitleService {
     } else u.searchParams.set(qKey, o.query);
   }
 
-  private async searchSubdl(apiKey: string, o: { query: string; tmdbId?: number | null; mediaType?: string; season?: number; episode?: number; lang: 'zh' | 'all' }): Promise<OnlineSubtitleResult[]> {
+  private async searchSubdl(apiKey: string, o: { query: string; tmdbId?: number | null; mediaType?: string; season?: number; episode?: number; lang: 'zh' | 'en' | 'all' }): Promise<OnlineSubtitleResult[]> {
     const u = new URL(`${this.ep('SUBDL_API_BASE', 'https://api.subdl.com/api/v1')}/subtitles`), dlOrigin = this.ep('SUBDL_DL_ORIGIN', 'https://dl.subdl.com');
     u.searchParams.set('api_key', apiKey); u.searchParams.set('subs_per_page', '15');
     if (o.lang === 'zh') u.searchParams.set('languages', 'ZH,ZH_BG');
+    else if (o.lang === 'en') u.searchParams.set('languages', 'EN');
     this.setTmdbParams(u, o, 'film_name', true);
     const data = await this.fetchJson(u.toString());
     if (data.status === false) throw new Error(data.error || 'SubDL 返回失败');
@@ -257,10 +259,11 @@ export class OnlineSubtitleService {
     });
   }
 
-  private async searchOpenSubtitles(apiKey: string, o: { query: string; tmdbId?: number | null; season?: number; episode?: number; lang: 'zh' | 'all' }): Promise<OnlineSubtitleResult[]> {
+  private async searchOpenSubtitles(apiKey: string, o: { query: string; tmdbId?: number | null; season?: number; episode?: number; lang: 'zh' | 'en' | 'all' }): Promise<OnlineSubtitleResult[]> {
     const u = new URL(`${this.ep('OPENSUBTITLES_API_BASE', 'https://api.opensubtitles.com/api/v1')}/subtitles`);
     this.setTmdbParams(u, o, 'query', false);
     if (o.lang === 'zh') u.searchParams.set('languages', 'zh-cn,zh-tw,zh-ze');
+    else if (o.lang === 'en') u.searchParams.set('languages', 'en');
     const data = await this.fetchJson(u.toString(), { headers: { 'Api-Key': apiKey, 'User-Agent': 'CloudVideo v3.3' } });
     return (data.data || []).flatMap((item: any) => {
       const file = item.attributes?.files?.[0];
@@ -274,14 +277,14 @@ export class OnlineSubtitleService {
     }).slice(0, 15);
   }
 
-  async search(opts: { filePath?: string; fileName: string; query?: string; tmdbId?: number | null; mediaType?: string; lang?: 'zh' | 'all' }): Promise<OnlineSubtitleSearchResponse> {
+  async search(opts: { filePath?: string; fileName: string; query?: string; tmdbId?: number | null; mediaType?: string; lang?: 'zh' | 'en' | 'all' }): Promise<OnlineSubtitleSearchResponse> {
     const s = this.db.getSettings(), ep = parseSeasonEpisode(opts.fileName), lang = opts.lang || 'zh';
     const searchQuery = (opts.query || '').trim() || cleanQueryFromTorrentName(opts.fileName).query || opts.fileName;
     const configuredProviders = { shooter: true, assrt: Boolean(s.assrtToken.trim()), subdl: Boolean(s.subdlApiKey.trim()), opensubtitles: Boolean(s.openSubtitlesApiKey.trim()) };
     const base = { query: searchQuery, tmdbId: opts.tmdbId, mediaType: opts.mediaType, season: ep.season, episode: ep.episode, lang };
     const tasks: Array<{ label: string; promise: Promise<OnlineSubtitleResult[]> }> = [];
     if (opts.filePath) tasks.push({ label: '射手哈希', promise: this.searchShooter(opts.filePath, opts.fileName, lang) });
-    if (configuredProviders.assrt) tasks.push({ label: '伪射手', promise: this.searchAssrt(s.assrtToken.trim(), searchQuery) });
+    if (configuredProviders.assrt && lang !== 'en') tasks.push({ label: '伪射手', promise: this.searchAssrt(s.assrtToken.trim(), searchQuery) });
     if (configuredProviders.subdl) tasks.push({ label: 'SubDL', promise: this.searchSubdl(s.subdlApiKey.trim(), base) });
     if (configuredProviders.opensubtitles) tasks.push({ label: 'OpenSubtitles', promise: this.searchOpenSubtitles(s.openSubtitlesApiKey.trim(), base) });
     const results: OnlineSubtitleResult[] = [], errors: string[] = [];

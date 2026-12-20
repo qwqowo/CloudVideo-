@@ -4,7 +4,7 @@ import type { DownloadLiveStatus, PlayerPageProps, ProbeResponse, SubtitleTrack,
 import { apiFetch, formatBytes, formatCountdown, formatDuration, parseEpisodeLabel, parseMediaTitle } from '../lib/api';
 import {
   buildNativeCueCss, buildStyledNativeVtt, EMPTY_CUE_INDEX, loadSubStylePrefs,
-  parseWebVttCues, sanitizeSubStyle, saveSubStylePrefs, type CueIndex, type SubStylePrefs,
+  parseWebVttCues, sanitizeSubStyle, saveSubStylePrefs, type CueIndex, type SubLangMode, type SubStylePrefs,
 } from '../lib/subtitles';
 import {
   buildVideoFilterCss, DEFAULT_PICTURE_LAB, ExternalLinksRow, PLAYBACK_SPEEDS, PlayerHud,
@@ -40,7 +40,8 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({ torrentHash, fileIndex, 
   const [aspectMode, setAspectMode] = useState<AspectMode>('contain');
   const [skipIntroSec, setSkipIntroSec] = useState(85);
   const [pictureLab, setPictureLab] = useState<PictureLabPrefs>(DEFAULT_PICTURE_LAB);
-  const [sub, setSub] = useState({ id: '', offset: 0, studioOpen: false, onlineOpen: false, uploading: false });
+  const [sub, setSub] = useState({ id: '', offset: 0, studioOpen: false, onlineOpen: false, onlineLang: 'zh' as 'zh' | 'en' | 'all', uploading: false });
+  const [peekZh, setPeekZh] = useState(false);
   const [cueIndex, setCueIndex] = useState<CueIndex>(EMPTY_CUE_INDEX);
   const [fallbackSubUrl, setFallbackSubUrl] = useState('');
   const [nativeBlobUrl, setNativeBlobUrl] = useState('');
@@ -193,7 +194,7 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({ torrentHash, fileIndex, 
     if (!ui.nativeFs || !activeSub || !cueIndex.cues.length) { setNativeBlobUrl(''); return; }
     let url = '';
     const t = window.setTimeout(() => {
-      url = URL.createObjectURL(new Blob([buildStyledNativeVtt(cueIndex.cues, subStyle, sub.offset)], { type: 'text/vtt;charset=utf-8' }));
+      url = URL.createObjectURL(new Blob([buildStyledNativeVtt(cueIndex, subStyle, sub.offset)], { type: 'text/vtt;charset=utf-8' }));
       setNativeBlobUrl(url); setSubTrackRev((r) => r + 1);
     }, 100);
     return () => { window.clearTimeout(t); if (url) URL.revokeObjectURL(url); };
@@ -220,6 +221,16 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({ torrentHash, fileIndex, 
   }, [useNativeTrack, trackSrc, subTrackRev]);
 
   const updateSubStyle = useCallback((patch: Partial<SubStylePrefs>) => setSubStyle((prev) => { const n = sanitizeSubStyle(patch, prev); saveSubStylePrefs(n); return n; }), []);
+  const cycleSubLang = useCallback(() => {
+    setSubStyle((prev) => {
+      const order: SubLangMode[] = ['bilingual', 'en', 'zh'];
+      const nextMode = order[(order.indexOf(prev.langMode) + 1) % order.length];
+      const next = sanitizeSubStyle({ langMode: nextMode }, prev);
+      saveSubStylePrefs(next);
+      flashHud(nextMode === 'en' ? '仅看英文 · 按住 H 偷看中文' : nextMode === 'zh' ? '字幕：仅看中文' : '字幕：双语模式');
+      return next;
+    });
+  }, [flashHud]);
   const toggleFullscreen = useCallback(() => {
     if (document.fullscreenElement) void document.exitFullscreen();
     else if (stageRef.current?.requestFullscreen) void stageRef.current.requestFullscreen();
@@ -307,15 +318,25 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({ torrentHash, fileIndex, 
       else if (k === 'f') toggleFullscreen();
       else if (k === 's') { e.preventDefault(); seekBy(skipIntroSec); }
       else if (k === 'a') { e.preventDefault(); cycleAspect(); }
+      else if (k === 'l') { e.preventDefault(); cycleSubLang(); }
+      else if (k === 'h' && !e.repeat && subStyle.langMode === 'en') { setPeekZh(true); }
       else if (k === 'c') { setSub((s) => ({ ...s, studioOpen: !s.studioOpen })); showControls(); }
       else if (e.key === ']' || e.key === '[') {
         const idx = PLAYBACK_SPEEDS.indexOf(playbackRate as (typeof PLAYBACK_SPEEDS)[number]);
         selectRate(PLAYBACK_SPEEDS[Math.min(PLAYBACK_SPEEDS.length - 1, Math.max(0, (idx === -1 ? 2 : idx) + (e.key === ']' ? 1 : -1)))]);
       } else if (k === 'n' && nextEpisode?.existsOnDisk) onSelectEpisode(nextEpisode.index);
     };
+    const onKeyUp = (e: KeyboardEvent) => { if (e.key.toLowerCase() === 'h') setPeekZh(false); };
+    const clearPeek = () => setPeekZh(false);
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [sub.onlineOpen, sub.studioOpen, playbackRate, skipIntroSec, nextEpisode, onSelectEpisode, togglePlay, seekBy, flashHud, toggleFullscreen, showControls, selectRate, cycleAspect]);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', clearPeek);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', clearPeek);
+    };
+  }, [sub.onlineOpen, sub.studioOpen, subStyle.langMode, playbackRate, skipIntroSec, nextEpisode, onSelectEpisode, togglePlay, seekBy, flashHud, toggleFullscreen, showControls, selectRate, cycleAspect, cycleSubLang]);
 
   const onTouch = (kind: 'start' | 'move' | 'end', e: React.TouchEvent<HTMLDivElement>) => {
     const s = touchRef.current;
@@ -393,14 +414,15 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({ torrentHash, fileIndex, 
     toggleFullscreen, selectEpisode: onSelectEpisode,
     selectAudio: (idx: number, sec: number) => { setAudioTrack(idx); switchMode('remux', sec); },
     toggleSubStudio: () => { setSub((s) => ({ ...s, studioOpen: !s.studioOpen })); showControls(); },
-    openOnlineSub: () => { if (document.fullscreenElement) void document.exitFullscreen(); setSub((s) => ({ ...s, studioOpen: false, onlineOpen: true })); },
+    cycleSubLang,
+    openOnlineSub: (lang?: 'zh' | 'en' | 'all') => { if (document.fullscreenElement) void document.exitFullscreen(); setSub((s) => ({ ...s, studioOpen: false, onlineOpen: true, onlineLang: lang ?? (subStyle.langMode === 'en' ? 'en' : 'zh') })); },
     toggleEpisodes: () => setUi((u) => ({ ...u, drawer: !u.drawer })),
     markWatchedNext: () => void handleMarkWatched(true, true),
     keepChrome: (hold: boolean) => setUi((u) => (u.hold === hold ? u : { ...u, hold })),
     persistVol: (v: number, m: boolean) => { prefsRef.current.volume = v; prefsRef.current.muted = m; },
     setPlaying: (playing: boolean) => setUi((u) => (u.playing === playing ? u : { ...u, playing })),
     notify: (m: string, isErr?: boolean) => (isErr ? toast.err(m) : toast.ok(m)),
-  }), [handleBack, togglePlay, seekBy, seekTo, switchMode, selectRate, cycleAspect, updateSkipIntroSec, updatePictureLab, resetPictureLab, toggleFullscreen, onSelectEpisode, showControls, handleMarkWatched, toast]);
+  }), [handleBack, togglePlay, seekBy, seekTo, switchMode, selectRate, cycleAspect, cycleSubLang, subStyle.langMode, updateSkipIntroSec, updatePictureLab, resetPictureLab, toggleFullscreen, onSelectEpisode, showControls, handleMarkWatched, toast]);
 
   const videoFilterCss = useMemo(() => buildVideoFilterCss(pictureLab), [pictureLab]);
 
@@ -450,13 +472,13 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({ torrentHash, fileIndex, 
                   className={`cloudvideo-player w-full bg-black ${ui.stageFs ? 'h-full' : 'aspect-video'} ${aspectMode === 'cover' ? 'object-cover' : aspectMode === 'fill' ? 'object-fill' : 'object-contain'}`}>
                   {activeSub && trackSrc && <track key={`${activeSub.id}-${subTrackRev}`} kind="subtitles" src={trackSrc} label={activeSub.title} default={useNativeTrack} />}
                 </video>
-                <SubtitleOverlay videoRef={videoRef} streamSrc={streamSrc} mode={mode} remuxOffset={remuxOffset} cueIndex={cueIndex} subOffsetSec={sub.offset} subStyle={subStyle} stageFullscreen={ui.stageFs} nativeVideoFullscreen={ui.nativeFs} hudVisible={hudVisible} enabled={Boolean(activeSub)} />
-                <SubtitleStudio open={sub.studioOpen} subtitles={probeData.probe.subtitles} selectedSubId={sub.id} uploadingSub={sub.uploading} subStyle={subStyle} subOffsetSec={sub.offset}
+                <SubtitleOverlay videoRef={videoRef} streamSrc={streamSrc} mode={mode} remuxOffset={remuxOffset} cueIndex={cueIndex} subOffsetSec={sub.offset} subStyle={subStyle} stageFullscreen={ui.stageFs} nativeVideoFullscreen={ui.nativeFs} hudVisible={hudVisible} enabled={Boolean(activeSub)} peekZh={peekZh} />
+                <SubtitleStudio open={sub.studioOpen} subtitles={probeData.probe.subtitles} selectedSubId={sub.id} uploadingSub={sub.uploading} subStyle={subStyle} subOffsetSec={sub.offset} cueIndex={cueIndex}
                   onSelectSub={(id) => setSub((s) => ({ ...s, id, offset: 0 }))} onUploadFile={(f) => void handleSubtitleUpload(f)} onOpenOnlineSearch={hudActions.openOnlineSub}
                   onUpdateStyle={updateSubStyle} onOffsetChange={(fn) => setSub((s) => ({ ...s, offset: fn(s.offset) }))} onClose={() => setSub((s) => ({ ...s, studioOpen: false }))} />
                 <PlayerHud videoRef={videoRef} streamSrc={streamSrc} probeData={probeData} displayTitle={displayTitle} mode={mode} remuxOffset={remuxOffset} audioTrack={audioTrack} playbackRate={playbackRate} aspectMode={aspectMode}
                   skipIntroSec={skipIntroSec} pictureLab={pictureLab}
-                  liveDownload={liveDownload} hasSubtitle={Boolean(sub.id)} subStudioOpen={sub.studioOpen} stageFullscreen={ui.stageFs} controlsVisible={ui.chrome} gestureHud={ui.hud} longPress2x={ui.lp2x}
+                  liveDownload={liveDownload} hasSubtitle={Boolean(sub.id)} subLangMode={subStyle.langMode} subStudioOpen={sub.studioOpen} stageFullscreen={ui.stageFs} controlsVisible={ui.chrome} gestureHud={ui.hud} longPress2x={ui.lp2x}
                   episodesCount={episodes.length} episodeDrawerOpen={ui.drawer} nextEpisode={nextEpisode} actions={hudActions} />
               </div>
 
@@ -479,7 +501,7 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({ torrentHash, fileIndex, 
                       <Badge>建议 ≥ {probeData.probe.requiredMbps} Mbps</Badge>
                       {probeData.mediaItem.deleteAfterAt && !probeData.mediaItem.pinned && <Badge tone="rose">{formatCountdown(probeData.mediaItem.deleteAfterAt)}</Badge>}
                       {!probeData.probe.canDirectPlay && mode === 'direct' && !directError && <button type="button" onClick={() => switchMode('remux')} className="px-2.5 py-0.5 rounded-full text-[11px] bg-amber-400/15 border border-amber-400/30 text-amber-200 hover:bg-amber-400/25">若无声点此切 Remux</button>}
-                      {!probeData.probe.subtitles.length && <button type="button" onClick={() => setSub((s) => ({ ...s, onlineOpen: true }))} className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] bg-sky-500/15 border border-sky-400/30 text-sky-200 hover:bg-sky-500/25"><Sparkles className="w-3 h-3" />暂无字幕 · 在线搜中文字幕</button>}
+                      {!probeData.probe.subtitles.length && <button type="button" onClick={() => hudActions.openOnlineSub()} className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] bg-sky-500/15 border border-sky-400/30 text-sky-200 hover:bg-sky-500/25"><Sparkles className="w-3 h-3" />暂无字幕 · 在线搜字幕</button>}
                     </div>
                   </div>
                   <div className="flex items-center gap-2 shrink-0 flex-wrap">
@@ -527,7 +549,7 @@ export const PlayerPage: React.FC<PlayerPageProps> = ({ torrentHash, fileIndex, 
       </div>
 
       {probeData && (
-        <OnlineSubModal open={sub.onlineOpen} torrentHash={torrentHash} fileIndex={fileIndex} fileName={probeData.fileName}
+        <OnlineSubModal open={sub.onlineOpen} torrentHash={torrentHash} fileIndex={fileIndex} fileName={probeData.fileName} initialLang={sub.onlineLang}
           onClose={() => setSub((s) => ({ ...s, onlineOpen: false }))}
           onMounted={(track, label) => { setProbeData((p) => (p ? { ...p, probe: { ...p.probe, subtitles: [track, ...p.probe.subtitles] } } : p)); setSub((s) => ({ ...s, id: track.id, offset: 0 })); toast.ok(`已在线挂载字幕（${label}）`); }} />
       )}

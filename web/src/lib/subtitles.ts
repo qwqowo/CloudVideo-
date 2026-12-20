@@ -1,5 +1,6 @@
 export interface ParsedVttCue { start: number; end: number; lines: string[]; alignTop: boolean; }
-export interface CueIndex { cues: ParsedVttCue[]; maxEnd: number[]; }
+export interface CueIndex { cues: ParsedVttCue[]; maxEnd: number[]; hasChinese: boolean; hasForeign: boolean; }
+export type SubLangMode = 'bilingual' | 'en' | 'zh';
 export interface SubStylePrefs {
   fontSizePx: number;
   bottomPct: number;
@@ -8,16 +9,22 @@ export interface SubStylePrefs {
   strokeStrength: 0 | 1 | 2 | 3;
   bgOpacity: number;
   secondaryScale: number;
+  langMode: SubLangMode;
   zhOnly: boolean;
   swapBilingual: boolean;
 }
 
 const STORAGE_KEY = 'cloudvideo_sub_style_v2';
-export const EMPTY_CUE_INDEX: CueIndex = { cues: [], maxEnd: [] };
+export const EMPTY_CUE_INDEX: CueIndex = { cues: [], maxEnd: [], hasChinese: false, hasForeign: false };
 export const DEFAULT_SUB_STYLE: SubStylePrefs = {
   fontSizePx: 22, bottomPct: 10, color: '#FFFFFF', fontWeight: 600,
-  strokeStrength: 2, bgOpacity: 0, secondaryScale: 80, zhOnly: false, swapBilingual: false,
+  strokeStrength: 2, bgOpacity: 0, secondaryScale: 80, langMode: 'bilingual', zhOnly: false, swapBilingual: false,
 };
+export const SUB_LANG_MODES: Array<{ id: SubLangMode; label: string; short: string; desc: string }> = [
+  { id: 'bilingual', label: '双语', short: '双语', desc: '同时显示中英文 / 原文字幕' },
+  { id: 'en', label: '仅英文', short: '仅英', desc: '隐藏中文翻译专练外语，按住 H 可临时偷看中文' },
+  { id: 'zh', label: '仅中文', short: '仅中', desc: '隐藏外语行，仅保留中文字幕' },
+];
 export const SUB_COLOR_SWATCHES = [
   { label: '纯净白', hex: '#FFFFFF' }, { label: '经典黄', hex: '#FDE68A' },
   { label: '柔灰白', hex: '#E4E4E7' }, { label: '冰河蓝', hex: '#BAE6FD' },
@@ -39,13 +46,19 @@ export function sanitizeSubStyle(patch: Partial<SubStylePrefs>, base: SubStylePr
   const fw = m.fontWeight === 400 || m.fontWeight === 500 || m.fontWeight === 600 || m.fontWeight === 700 ? m.fontWeight : base.fontWeight;
   const st = m.strokeStrength === 0 || m.strokeStrength === 1 || m.strokeStrength === 2 || m.strokeStrength === 3 ? m.strokeStrength : base.strokeStrength;
   const color = typeof m.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(m.color) ? m.color : base.color;
+  let langMode: SubLangMode = base.langMode;
+  if (patch.langMode === 'bilingual' || patch.langMode === 'en' || patch.langMode === 'zh') {
+    langMode = patch.langMode;
+  } else if (patch.zhOnly !== undefined) {
+    langMode = patch.zhOnly ? 'zh' : 'bilingual';
+  }
   return {
     fontSizePx: clamp(m.fontSizePx, 14, 52, base.fontSizePx),
     bottomPct: clamp(m.bottomPct, 4, 42, base.bottomPct),
     color, fontWeight: fw, strokeStrength: st,
     bgOpacity: clamp(m.bgOpacity, 0, 85, base.bgOpacity),
     secondaryScale: clamp(m.secondaryScale, 60, 100, base.secondaryScale),
-    zhOnly: Boolean(m.zhOnly), swapBilingual: Boolean(m.swapBilingual),
+    langMode, zhOnly: langMode === 'zh', swapBilingual: Boolean(m.swapBilingual),
   };
 }
 
@@ -80,8 +93,14 @@ const cleanLine = (raw: string): string =>
     .replace(/&nbsp;/gi, ' ').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>')
     .replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'").replace(/&amp;/gi, '&').trim();
 
+export const isForeignLine = (l: string): boolean =>
+  /[\u3040-\u30ff\uac00-\ud7af]/.test(l) || (/[a-zA-Z\u00c0-\u024f]/.test(l) && !/[\u4e00-\u9fff]/.test(l));
+export const isChineseLine = (l: string): boolean =>
+  /[\u4e00-\u9fff]/.test(l) && !/[\u3040-\u30ff]/.test(l);
+
 export function parseWebVttCues(vtt: string): CueIndex {
   const cues: ParsedVttCue[] = [];
+  let hasChinese = false, hasForeign = false;
   for (const block of vtt.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split(/\n[ \t]*\n+/)) {
     const trimmed = block.trimStart();
     if (!trimmed || /^(?:WEBVTT|NOTE|STYLE|REGION)\b/.test(trimmed)) continue;
@@ -92,13 +111,17 @@ export function parseWebVttCues(vtt: string): CueIndex {
     const start = parseTs(m[1]), end = parseTs(m[2]);
     if (end <= start) continue;
     const textLines = lines.slice(idx + 1).map(cleanLine).filter(Boolean);
-    if (textLines.length) cues.push({ start, end, lines: textLines, alignTop: /\bline:\s*(?:[0-9]|1[0-9]|20)%/i.test(m[3] || '') });
+    if (textLines.length) {
+      if (!hasChinese && textLines.some(isChineseLine)) hasChinese = true;
+      if (!hasForeign && textLines.some(isForeignLine)) hasForeign = true;
+      cues.push({ start, end, lines: textLines, alignTop: /\bline:\s*(?:[0-9]|1[0-9]|20)%/i.test(m[3] || '') });
+    }
   }
   cues.sort((a, b) => a.start - b.start || a.end - b.end);
   const maxEnd = new Array<number>(cues.length);
   let hi = 0;
   for (let i = 0; i < cues.length; i++) { if (cues[i].end > hi) hi = cues[i].end; maxEnd[i] = hi; }
-  return { cues, maxEnd };
+  return { cues, maxEnd, hasChinese, hasForeign };
 }
 
 /** O(log N + k) binary-search cue lookup using prefix maxEnd pruning. */
@@ -128,17 +151,53 @@ export function findActiveCues(index: CueIndex, timeSec: number, offsetSec: numb
 export const activeCuesSignature = (cues: ParsedVttCue[]): string =>
   cues.length ? cues.map((c) => `${c.alignTop ? 1 : 0}:${c.start}:${c.end}:${c.lines.join('|')}`).join('\n') : '';
 
-const isForeign = (l: string) => /[\u3040-\u30ff]/.test(l) || (/[a-zA-Z]{2,}/.test(l) && !/[\u4e00-\u9fff]/.test(l));
-const isChinese = (l: string) => /[\u4e00-\u9fff]/.test(l) && !/[\u3040-\u30ff]/.test(l);
+export function resolveBilingualLines(
+  lines: string[],
+  style: Pick<SubStylePrefs, 'langMode' | 'zhOnly' | 'swapBilingual'>,
+  opts: { trackIsBilingual?: boolean; peekZh?: boolean } = {}
+): { isBilingual: boolean; items: Array<{ text: string; secondary: boolean; peek?: boolean }> } {
+  const hasZh = lines.some(isChineseLine);
+  const hasFg = lines.some(isForeignLine);
+  const isBilingual = hasZh && hasFg;
+  const trackBilingual = Boolean(opts.trackIsBilingual || isBilingual);
+  const mode: SubLangMode = style.langMode || (style.zhOnly ? 'zh' : 'bilingual');
 
-export function resolveBilingualLines(lines: string[], style: Pick<SubStylePrefs, 'zhOnly' | 'swapBilingual'>) {
-  const isBilingual = lines.some(isChinese) && lines.some(isForeign);
-  let visible = isBilingual && style.zhOnly ? lines.filter((l) => !isForeign(l)) : [...lines];
-  if (isBilingual && !style.zhOnly && style.swapBilingual && visible.length >= 2) {
-    const zh = visible.filter((l) => !isForeign(l)), fg = visible.filter(isForeign);
-    visible = isForeign(visible[0]) ? [...zh, ...fg] : [...fg, ...zh];
+  if (mode === 'en') {
+    if (opts.peekZh && hasZh) {
+      const fg = lines.filter((l) => !isChineseLine(l));
+      const zh = lines.filter(isChineseLine);
+      return {
+        isBilingual,
+        items: [
+          ...fg.map((text) => ({ text, secondary: false })),
+          ...zh.map((text) => ({ text, secondary: true, peek: true })),
+        ],
+      };
+    }
+    if (hasFg) {
+      const fg = lines.filter((l) => !isChineseLine(l));
+      return { isBilingual, items: fg.map((text) => ({ text, secondary: false })) };
+    }
+    // Suppress stray Chinese-only cues / ASS timing tails when the track itself has foreign lines
+    if (trackBilingual && hasZh) return { isBilingual, items: [] };
+    return { isBilingual, items: lines.map((text) => ({ text, secondary: false })) };
   }
-  return { isBilingual, items: visible.map((text) => ({ text, secondary: isBilingual && isForeign(text) })) };
+
+  if (mode === 'zh') {
+    if (hasZh) {
+      const zh = lines.filter((l) => !isForeignLine(l));
+      return { isBilingual, items: zh.map((text) => ({ text, secondary: false })) };
+    }
+    if (trackBilingual && hasFg) return { isBilingual, items: [] };
+    return { isBilingual, items: lines.map((text) => ({ text, secondary: false })) };
+  }
+
+  let visible = [...lines];
+  if (isBilingual && style.swapBilingual && visible.length >= 2) {
+    const zh = visible.filter((l) => !isForeignLine(l)), fg = visible.filter(isForeignLine);
+    visible = isForeignLine(visible[0]) ? [...zh, ...fg] : [...fg, ...zh];
+  }
+  return { isBilingual, items: visible.map((text) => ({ text, secondary: isBilingual && isForeignLine(text) })) };
 }
 
 const fmtTs = (sec: number) => {
@@ -148,13 +207,14 @@ const fmtTs = (sec: number) => {
 };
 const escVtt = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-export function buildStyledNativeVtt(cues: ParsedVttCue[], style: SubStylePrefs, offsetSec: number): string {
+export function buildStyledNativeVtt(cueIndex: CueIndex, style: SubStylePrefs, offsetSec: number): string {
   const out = ['WEBVTT', ''];
   const bottomLine = Math.max(45, Math.min(94, 98 - style.bottomPct));
-  for (const cue of cues) {
+  const trackIsBilingual = cueIndex.hasChinese && cueIndex.hasForeign;
+  for (const cue of cueIndex.cues) {
     const start = Math.max(0, cue.start + offsetSec), end = Math.max(0, cue.end + offsetSec);
     if (end <= start) continue;
-    const { items } = resolveBilingualLines(cue.lines, style);
+    const { items } = resolveBilingualLines(cue.lines, style, { trackIsBilingual });
     if (!items.length) continue;
     out.push(`${fmtTs(start)} --> ${fmtTs(end)} ${cue.alignTop ? 'line:6%' : `line:${bottomLine}%`} align:center`);
     for (const it of items) out.push(it.secondary ? `<c.sec>${escVtt(it.text)}</c>` : escVtt(it.text));

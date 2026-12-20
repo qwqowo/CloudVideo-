@@ -1,12 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity, ArrowLeft, Check, ChevronRight, Copy, ExternalLink, FastForward, Film,
-  Keyboard, Loader2, Maximize2, Minimize2, Pause, PictureInPicture2, Play, RectangleHorizontal,
-  Repeat, RotateCcw, RotateCw, Search, Settings, SkipForward, SlidersHorizontal, Sparkles,
-  SunMedium, Volume1, Volume2, VolumeX, X,
+  Keyboard, Languages, Loader2, Maximize2, Minimize2, Pause, PictureInPicture2, Play,
+  RectangleHorizontal, Repeat, RotateCcw, RotateCw, Search, Settings, SkipForward,
+  SlidersHorizontal, Sparkles, SunMedium, Volume1, Volume2, VolumeX, X,
 } from 'lucide-react';
 import type { DownloadLiveStatus, ProbeResponse } from '../types';
 import { copyToClipboard, formatDuration, formatSpeed } from '../lib/api';
+import type { SubLangMode } from '../lib/subtitles';
 
 export const PLAYBACK_SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
 export const SKIP_INTRO_PRESETS = [60, 85, 90, 120] as const;
@@ -80,7 +81,8 @@ export interface PlayerHudActions {
   updatePictureLab: (patch: Partial<PictureLabPrefs>) => void;
   resetPictureLab: () => void;
   toggleSubStudio: () => void;
-  openOnlineSub: () => void;
+  cycleSubLang: () => void;
+  openOnlineSub: (lang?: 'zh' | 'en' | 'all') => void;
   toggleFullscreen: () => void;
   toggleEpisodes: () => void;
   selectEpisode: (i: number) => void;
@@ -105,6 +107,7 @@ export interface PlayerHudProps {
   pictureLab: PictureLabPrefs;
   liveDownload: DownloadLiveStatus | null;
   hasSubtitle: boolean;
+  subLangMode: SubLangMode;
   subStudioOpen: boolean;
   stageFullscreen: boolean;
   controlsVisible: boolean;
@@ -121,7 +124,7 @@ const iconBtn = 'min-w-[34px] min-h-[34px] rounded-full flex items-center justif
 
 export const PlayerHud: React.FC<PlayerHudProps> = ({
   videoRef, streamSrc, probeData, displayTitle, mode, remuxOffset, audioTrack, playbackRate, aspectMode,
-  skipIntroSec, pictureLab, liveDownload, hasSubtitle, subStudioOpen, stageFullscreen, controlsVisible,
+  skipIntroSec, pictureLab, liveDownload, hasSubtitle, subLangMode, subStudioOpen, stageFullscreen, controlsVisible,
   gestureHud, longPress2x, episodesCount, episodeDrawerOpen, nextEpisode, actions,
 }) => {
   const scrubRef = useRef<HTMLDivElement | null>(null);
@@ -333,8 +336,8 @@ export const PlayerHud: React.FC<PlayerHudProps> = ({
           <div className="grid grid-cols-2 gap-1.5 text-[11px]">
             {[
               ['Space', '播放/暂停'], ['←/→', '快退/进 10s'],
-              ['S', `跳过片头 +${skipIntroSec}s`], ['B', 'A-B 片段循环'],
-              ['P', '实时画质调校'], ['A', '画面比例切换'],
+              ['L', '双语/仅英/仅中'], ['H', '按住偷看中文'],
+              ['S', `跳过片头 +${skipIntroSec}s`], ['A', '画面比例切换'],
               ['↑/↓', '音量调节'], ['[/]', '倍速调节'],
               ['F', '影院全屏'], ['M', '静音切换'],
               ['C', '字幕样式'], ['N', '下一集'],
@@ -380,12 +383,25 @@ export const PlayerHud: React.FC<PlayerHudProps> = ({
         {/* Unified More Settings Popover (keeps the play bar ultra-clean) */}
         {popover === 'more' && (
           <div className="keep-dark absolute bottom-16 right-3 sm:right-5 z-40 w-64 max-w-[calc(100vw-28px)] rounded-2xl bg-[#111114]/95 border border-white/12 backdrop-blur-xl shadow-2xl p-2 text-xs text-zinc-200 space-y-0.5">
+            {hasSubtitle && (
+              <button
+                type="button"
+                onClick={actions.cycleSubLang}
+                className="w-full px-3 py-2 rounded-xl flex items-center justify-between hover:bg-white/10 transition"
+              >
+                <span className="flex items-center gap-2.5"><Languages className="w-3.5 h-3.5 text-zinc-400" />字幕语言</span>
+                <span className="text-[11px] text-white font-medium">
+                  {subLangMode === 'en' ? '仅英文' : subLangMode === 'zh' ? '仅中文' : '双语'}
+                </span>
+              </button>
+            )}
+
             <button
               type="button"
-              onClick={() => { actions.openOnlineSub(); setPopover('none'); }}
+              onClick={() => { actions.openOnlineSub(subLangMode === 'en' ? 'en' : 'zh'); setPopover('none'); }}
               className="w-full px-3 py-2 rounded-xl flex items-center justify-between hover:bg-white/10 transition"
             >
-              <span className="flex items-center gap-2.5"><Search className="w-3.5 h-3.5 text-zinc-400" />在线搜中文字幕</span>
+              <span className="flex items-center gap-2.5"><Search className="w-3.5 h-3.5 text-zinc-400" />在线搜字幕</span>
               <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
             </button>
 
@@ -704,7 +720,9 @@ export const PlayerHud: React.FC<PlayerHudProps> = ({
               className={`inline-flex items-center gap-1.5 min-h-[34px] px-2.5 rounded-full text-[11px] transition ${subStudioOpen ? 'bg-white text-zinc-950 font-medium' : 'text-zinc-100 hover:bg-white/15'}`}
             >
               <SlidersHorizontal className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">字幕</span>
+              <span className="hidden sm:inline">
+                {hasSubtitle && subLangMode === 'en' ? '仅英文' : hasSubtitle && subLangMode === 'zh' ? '仅中文' : '字幕'}
+              </span>
               {hasSubtitle && !subStudioOpen && <span className="w-1.5 h-1.5 rounded-full bg-white/80" />}
             </button>
 

@@ -103,9 +103,10 @@ export async function registerStreamRoutes(
     if (!target) return reply.code(404).send({ error: 'NotFound', message: '视频文件不存在' });
     const q = req.query as { q?: string; lang?: string }, tmdbRec = db.getTmdbCache(p.hash), userQ = (q.q || '').trim();
     const customQ = Boolean(userQ) && userQ !== (tmdbRec?.title || '') && userQ !== (tmdbRec?.originalTitle || '');
+    const lang = q.lang === 'all' ? 'all' : q.lang === 'en' ? 'en' : 'zh';
     return onlineSubs.search({
       filePath: target.absPath, fileName: target.fileName, query: userQ || tmdbRec?.title || tmdbRec?.originalTitle || '',
-      tmdbId: customQ ? null : (tmdbRec?.tmdbId ?? null), mediaType: customQ ? undefined : (tmdbRec?.mediaType || undefined), lang: q.lang === 'all' ? 'all' : 'zh',
+      tmdbId: customQ ? null : (tmdbRec?.tmdbId ?? null), mediaType: customQ ? undefined : (tmdbRec?.mediaType || undefined), lang,
     });
   });
 
